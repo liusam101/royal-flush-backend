@@ -71,6 +71,15 @@ const tableManager = {
     return tables[tableId]?.currency || 'royal';
   },
 
+  isTournamentTable(tableId) {
+    return !!tables[tableId]?.isTournament;
+  },
+
+  // Every table where this connection has a seat.
+  tablesForSocket(socketId) {
+    return Object.keys(tables).filter(tid => tables[tid].seats.some(s => s.socketId === socketId));
+  },
+
   // Create a new dynamic table (for SNGs/tournaments)
   createTable(tableId, { name, sb, bb, ante=0, maxSeats, isTournament=false }) {
     if (tables[tableId]) return; // already exists
@@ -527,6 +536,7 @@ const tableManager = {
     // Posting a blind is not acting — reset after blinds so BB retains their option
     t.seats.forEach(s => s.acted = false);
     console.log(`    [${tableId}] Hand — ${t.seats.map(s=>s.name).join(' vs ')} | pot=$${t.pot}${t.ante?' (ante '+t.ante+')':''}`);
+    this._armAutoFold(tableId);
   },
 
   _nextActor(tableId) {
@@ -538,7 +548,13 @@ const tableManager = {
       loops++;
     }
     t.actIdx = next;
+    this._armAutoFold(tableId);
+  },
 
+  // Must run whenever the turn moves, including the first turn of a hand or
+  // street — otherwise a sat-out player who is first to act freezes the table.
+  _armAutoFold(tableId) {
+    const t = tables[tableId];
     // Auto-fold sit-out players. Standard = 20s; during bubble hand-for-hand the
     // tournament layer sets t._fastAutoFoldMs = 5000 so the bubble breaks faster.
     const actor = t.seats[t.actIdx];
@@ -595,6 +611,7 @@ const tableManager = {
     }
 
     console.log(`    [${tableId}] → ${t.phase} | board: ${t.board.map(c=>c.r+c.s).join(' ')} | actor: ${t.seats[t.actIdx]?.name}`);
+    this._armAutoFold(tableId);
     return null;
   },
 

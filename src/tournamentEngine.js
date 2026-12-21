@@ -180,11 +180,19 @@ const tournamentEngine = {
     const t = tournaments[tournId];
     if (!t) return { ok:false, error:'Tournament not found' };
     if (t.status !== 'registering' && t.status !== 'scheduled') return { ok:false, error:'Cannot unregister' };
-    t.registeredPlayers = userId
-      ? t.registeredPlayers.filter(p=>p.userId!==userId)
-      : t.registeredPlayers.filter(p=>p.socketId!==socketId);
+    const isMe = p => (userId ? p.userId === userId : p.socketId === socketId);
+    if (!t.registeredPlayers.some(isMe)) return { ok:false, error:'You are not registered' };
+    t.registeredPlayers = t.registeredPlayers.filter(p => !isMe(p));
     _recomputePrizes(t);
     return { ok:true };
+  },
+
+  // Undo a registration whose buy-in could not be charged.
+  removeEntry(tournId, entry) {
+    const t = tournaments[tournId];
+    if (!t) return;
+    t.registeredPlayers = t.registeredPlayers.filter(p => p !== entry);
+    _recomputePrizes(t);
   },
 
   // Update a registered player's socketId (e.g. on reconnect). Clears the disconnected flag.
