@@ -39,11 +39,10 @@ router.get('/tables', auth, (req, res) => {
   })));
 });
 
-router.post('/tables/:tableId/kick', auth, (req, res) => {
+router.post('/tables/:tableId/kick', auth, async (req, res) => {
   const { socketId } = req.body;
   if (!socketId) return res.status(400).json({ error:'socketId required' });
-  tableManager.leaveTable(req.params.tableId, socketId);
-  req.io?.to(req.params.tableId).emit('tableState', tableManager.getTableState(req.params.tableId));
+  await req.ejectSocket(socketId, req.params.tableId); // settles their chips
   req.io?.to(socketId).emit('kicked', { reason:'Removed by admin' });
   res.json({ ok:true });
 });
@@ -91,12 +90,11 @@ router.delete('/tournaments/:id', auth, (req, res) => {
 });
 
 // ── Player management ────────────────────────────────────────────
-router.post('/players/kick', auth, (req, res) => {
+router.post('/players/kick', auth, async (req, res) => {
   const { socketId, reason } = req.body;
   req.io?.to(socketId).emit('kicked', { reason: reason||'Removed by admin' });
   // Remove from all tables
-  const { affected } = tableManager.removePlayer(socketId);
-  affected.forEach(tid=>req.io?.to(tid).emit('tableState', tableManager.getTableState(tid)));
+  const affected = await req.ejectSocket(socketId); // settles their chips
   res.json({ ok:true, tablesAffected:affected });
 });
 

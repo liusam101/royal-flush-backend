@@ -206,6 +206,7 @@ function verifyToken(token) {
 // CHIP UPDATES
 // ══════════════════════════════════════════════════════════════════════════
 async function updateChips(userId, deltaRoyal, deltaGold, client = null) {
+  deltaGold = Math.trunc(deltaGold || 0); // gold_chips is BIGINT — fractions make the query fail
   if (useDB) {
     const run = client
       ? (sql, params) => client.query(sql, params)
@@ -221,6 +222,27 @@ async function updateChips(userId, deltaRoyal, deltaGold, client = null) {
     if (deltaGold)  users[userId].goldChips = Math.max(0, (users[userId].goldChips || 0) + deltaGold);
     saveUsers(users);
   }
+  return true;
+}
+
+// Take `amount` only if the balance still covers it on top of `reserved`
+// (money already sitting on cash tables). Returns false, changing nothing, if not.
+async function debitChips(userId, amount, currency, reserved = 0, client = null) {
+  if (!(amount > 0)) throw new Error('Debit amount must be positive');
+  if (useDB) {
+    const col = currency === 'gold' ? 'gold_chips' : 'chips';
+    const sql = `UPDATE users SET ${col} = ${col} - $1::numeric
+                 WHERE id=$2 AND ${col} >= $1::numeric + $3::numeric RETURNING id`;
+    const params = [amount, userId, reserved];
+    const rows = client ? (await client.query(sql, params)).rows : await db.query(sql, params);
+    return rows.length === 1;
+  }
+  const users = loadUsers();
+  const u = users[userId];
+  const field = currency === 'gold' ? 'goldChips' : 'chips';
+  if (!u || (u[field] || 0) + 1e-9 < amount + reserved) return false;
+  u[field] -= amount;
+  saveUsers(users);
   return true;
 }
 
@@ -371,6 +393,6 @@ async function authMiddleware(req, res, next) {
 
 module.exports = {
   initAuth, register, login, verifyToken, verifyTokenAsync,
-  getUser, updateChips, banUser, getAllUsers, authMiddleware,
+  getUser, updateChips, debitChips, banUser, getAllUsers, authMiddleware,
   verifyEmail, setOTP, verifyOTP, resetPassword, updateStats, JWT_SECRET
 };
