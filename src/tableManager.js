@@ -43,7 +43,11 @@ function calcPots(seats, deadMoney = 0) {
   for (const level of levels) {
     const amount = seats.reduce((sum, s) =>
       sum + Math.min(s.totalBet || 0, level) - Math.min(s.totalBet || 0, prev), 0);
-    pots.push({ amount, own: level - prev, eligible: live.filter(s => s.totalBet >= level) });
+    const eligible = live.filter(s => s.totalBet >= level);
+    // The part of a lone bettor's chips that nobody matched isn't really in play.
+    const own = level - prev;
+    const matched = Math.max(0, ...seats.filter(s => s !== eligible[0]).map(s => Math.min(s.totalBet || 0, level) - prev));
+    pots.push({ amount, own, eligible, uncalled: eligible.length === 1 ? own - matched : 0 });
     prev = level;
   }
   if (pots.length) {
@@ -412,9 +416,16 @@ const tableManager = {
     const pots = calcPots(t.seats, t.deadMoney);
     const unit = unitOf(t);
 
-    // Rake: 2.5% capped at $3, taken only when there is a single pot.
-    const rake = pots.length === 1 ? rakeFor(t, pots[0].amount) : 0;
+    // Rake: 2.5% of everything contested, side pots included, capped at $3 for the
+    // whole hand. Taken from the main pot first, then each side pot in turn.
+    // Uncalled bets are handed back unraked.
+    const rake = rakeFor(t, pots.reduce((sum, p) => sum + p.amount - p.uncalled, 0));
     t._rakeCollected = (t._rakeCollected || 0) + rake;
+    let owed = rake;
+    for (const pot of pots) {
+      pot.rake = Math.min(owed, roundMoney(pot.amount - pot.uncalled));
+      owed = roundMoney(owed - pot.rake);
+    }
 
     const won = new Map(); // seat → chips won (not counting its own uncalled bet)
     const sidePots = [];
@@ -423,13 +434,13 @@ const tableManager = {
         // Nobody left to contest it: hand it back. It only counts as a win if
         // it holds chips from players who folded.
         const [s] = pot.eligible;
-        s.stack = roundMoney(s.stack + pot.amount);
-        if (pot.amount > pot.own) won.set(s, (won.get(s) || 0) + pot.amount);
+        s.stack = roundMoney(s.stack + pot.amount - pot.rake);
+        if (pot.amount > pot.own) won.set(s, (won.get(s) || 0) + pot.amount - pot.uncalled - pot.rake);
         return;
       }
       const result  = t.engine.showdown(pot.eligible, t.board);
       const winners = pot.eligible.filter(s => result.winners.includes(s.name));
-      const net     = roundMoney(pot.amount - rake);
+      const net     = roundMoney(pot.amount - pot.rake);
       const share   = floorTo(net / winners.length, unit);
       winners.forEach((w, k) => {
         // Odd chips go to the first winner.

@@ -392,22 +392,48 @@ router.get('/leaderboard', async (req, res) => {
   } catch(e) { res.status(500).json({ error: 'Server error' }); }
 });
 
-// ── RC daily claim (Barrel Chip — persists balance to DB) ─────────────────
-const RC_DAILY_CHIPS = 1; // $1 RC value
+// ── Free daily Barrel Chip ────────────────────────────────────────────────
+// One every 24 hours, and only while the balance is $1.00 or less. The balance
+// includes chips sitting on tables, so buying in doesn't unlock a claim.
+const RC_DAILY_CHIPS = 1; // $1 value
+const RC_MAX_BALANCE = 1; // no free chip above this
+
+async function rcClaimStatus(userId) {
+  const row = await queryOne('SELECT chips, last_rc_at, last_rc_day FROM users WHERE id=$1', [userId]);
+  if (!row) return { available: false, reason: 'cooldown', nextClaimAt: null };
+  let next = row.last_rc_at ? new Date(row.last_rc_at).getTime() + 24 * 3600 * 1000 : 0;
+  // Claims made before last_rc_at was recorded only know their (UTC) day.
+  const today = new Date().toISOString().slice(0, 10);
+  if (!next && row.last_rc_day === today) next = Date.parse(today) + 24 * 3600 * 1000;
+  if (next > Date.now()) return { available: false, reason: 'cooldown', nextClaimAt: next };
+  if (Number(row.chips) > RC_MAX_BALANCE) return { available: false, reason: 'balance', nextClaimAt: null };
+  return { available: true, reason: null, nextClaimAt: null };
+}
+
+router.get('/rc-claim/status', authMiddleware, async (req, res) => {
+  try { res.json({ ok: true, maxBalance: RC_MAX_BALANCE, ...(await rcClaimStatus(req.user.id)) }); }
+  catch(e) { res.status(500).json({ error: 'Server error' }); }
+});
 
 router.post('/rc-claim', authMiddleware, async (req, res) => {
-  const today = new Date().toISOString().slice(0, 10);
   try {
-    // Atomic DB update — same pattern as daily-bonus/claim.
-    // Rejects if last_rc_day already equals today, preventing double-claims
-    // even across server restarts or multiple Railway instances.
+    // One statement checks the rules and pays, so simultaneous claims can't both win.
     const rows = await dbQuery(
-      'UPDATE users SET last_rc_day=$1, chips = chips + $3 WHERE id=$2 AND (last_rc_day IS DISTINCT FROM $1) RETURNING id',
-      [today, req.user.id, RC_DAILY_CHIPS]
+      `UPDATE users SET last_rc_at = NOW(), last_rc_day = $1, chips = chips + $3
+       WHERE id = $2 AND chips <= $4
+         AND (last_rc_at < NOW() - INTERVAL '24 hours'
+              OR (last_rc_at IS NULL AND last_rc_day IS DISTINCT FROM $1))
+       RETURNING chips, EXTRACT(EPOCH FROM last_rc_at) * 1000 AS claimed_ms`,
+      [new Date().toISOString().slice(0, 10), req.user.id, RC_DAILY_CHIPS, RC_MAX_BALANCE]
     );
-    if (!rows.length) return res.status(429).json({ error: 'Already claimed today.' });
-    res.json({ ok: true });
-  } catch(e) { res.status(500).json({ error: 'Server error' }); }
+    if (!rows.length) {
+      const status = await rcClaimStatus(req.user.id);
+      return res.status(429).json({ ...status, error: status.reason === 'balance'
+        ? `Free chips are only for balances of $${RC_MAX_BALANCE.toFixed(2)} or less.`
+        : 'You have already claimed your free chip. Come back later.' });
+    }
+    res.json({ ok: true, balance: Number(rows[0].chips), nextClaimAt: Number(rows[0].claimed_ms) + 24 * 3600 * 1000 });
+  } catch(e) { console.error('/rc-claim:', e.message); res.status(500).json({ error: 'Server error' }); }
 });
 
 module.exports = router;

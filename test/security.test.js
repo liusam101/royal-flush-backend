@@ -99,11 +99,36 @@ test('a Stripe payment is credited exactly once and counts toward deposit limits
   assert.equal((await S.api('/api/auth/rg', null, p.token)).rg.usage.depositedToday, 25);
 });
 
-test('free daily claims pay once', opts, async () => {
+test('the free Barrel Chip: one per 24 hours, only with $1 or less', opts, async () => {
+  const claim = p => S.api('/api/auth/rc-claim', {}, p.token);
+  const rich = await S.player(1.01), poor = await S.player(1);
+  assert.equal((await claim(rich)).reason, 'balance');
+  assert.equal((await S.bal(rich)).royal, 1.01);
+  assert.equal((await S.api('/api/auth/rc-claim/status', null, poor.token)).available, true);
+  const tries = await Promise.all([1, 2, 3].map(() => claim(poor)));
+  assert.equal(tries.filter(t => t.ok).length, 1);
+  assert.equal((await S.bal(poor)).royal, 2);
+  const setClaim = (hours) => S.db.query(`UPDATE users SET chips=0, last_rc_at = NOW() - $1 * INTERVAL '1 hour' WHERE id=$2`, [hours, poor.id]);
+  await setClaim(23);                                   // even if it is a new calendar day
+  const early = await claim(poor);
+  assert.equal(early.reason, 'cooldown');
+  assert.ok(early.nextClaimAt > Date.now());
+  await setClaim(24.1);
+  assert.equal((await claim(poor)).ok, true);
+});
+
+test('chips on a table count toward the free-chip balance limit', opts, async () => {
+  const p = await S.player(10);
+  await emit(p.sock, 'joinTable', { tableId: 'midnight-velvet', buyIn: 10 });
+  assert.ok(p.sock.seen.joinedTable);
+  assert.equal((await S.api('/api/auth/rc-claim', {}, p.token)).reason, 'balance');
+  await emit(p.sock, 'leaveTable', { tableId: 'midnight-velvet' });
+});
+
+test('the daily Gold bonus pays once', opts, async () => {
   const p = await S.player();
-  await Promise.all([1, 2, 3].map(() => S.api('/api/auth/rc-claim', {}, p.token)));
   await Promise.all([1, 2, 3].map(() => S.api('/api/auth/daily-bonus/claim', {}, p.token)));
-  assert.deepEqual(await S.bal(p), { royal: 11, gold: 251250 });
+  assert.equal((await S.bal(p)).gold, 251250);
 });
 
 test('friends, avatars and hand history survive a restart', opts, async () => {

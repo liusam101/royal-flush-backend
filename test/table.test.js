@@ -86,6 +86,41 @@ test('the ante goes to the winner, not back to the big blind', () => {
   assert.ok(toOthers > 0);
 });
 
+// Everyone goes all-in, so the pots are known exactly.
+function allIn(stacks) {
+  const t = table(stacks, { isTournament: false });
+  tm.startNewHand(t);
+  let r; while (!r?.handOver) { const a = actor(t); r = act(t, a.toCall >= a.stack ? 'call' : 'raise', 1e9); }
+  const left = Math.round(tm.getTableState(t).seats.reduce((s, x) => s + x.stack, 0) * 100) / 100;
+  tm.removeTable(t);
+  return { hr: r.handResult, left };
+}
+
+test('rake covers side pots, is capped per hand, and skips uncalled bets', () => {
+  // Main pot 120 + side pot 40 = 160 contested; the last 20 of the biggest stack is uncalled.
+  for (let i = 0; i < 30; i++) {
+    const { hr, left } = allIn([40, 60, 80]);
+    assert.equal(hr.rake, 3);                            // 2.5% of 160 is 4, capped at 3
+    assert.equal(left, 177);
+    assert.equal(hr.sidePots.length, 2);
+    assert.deepEqual(hr.sidePots.map(p => p.amount), [117, 40]); // main pot pays first
+  }
+  // Heads-up with unequal stacks: 80 contested, 60 handed back untouched.
+  const { hr, left } = allIn([40, 100]);
+  assert.equal(hr.rake, 2);
+  assert.equal(left, 138);
+  assert.ok(hr.amount <= 78.001);
+});
+
+test('tournaments are never raked', () => {
+  const t = table([40, 60, 80]);
+  tm.startNewHand(t);
+  let r; while (!r?.handOver) { const a = actor(t); r = act(t, a.toCall >= a.stack ? 'call' : 'raise', 1e9); }
+  assert.equal(r.handResult.rake, 0);
+  assert.equal(total(t), 180);
+  tm.removeTable(t);
+});
+
 test('unknown actions are refused instead of counting as a free check', () => {
   const t = table([100, 100]);
   tm.startNewHand(t);
