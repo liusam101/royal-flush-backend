@@ -7,6 +7,7 @@
 const express = require('express');
 const router  = express.Router();
 const { authMiddleware, updateChips, getUser } = require('./auth');
+const rg = require('./responsibleGambling');
 
 // Lazy init — Stripe throws at module load if key is missing
 let _stripe = null;
@@ -37,27 +38,23 @@ const PACKAGES = {
 
 // ── Idempotent credit helper ────────────────────────────────────────────────
 // Returns true if chips were credited, false if already processed.
+// The payment row and the chips are written together: both happen or neither.
 async function creditSession(sessionId, userId, pkg) {
-  try {
-    // INSERT fails with 23505 if session already processed (PRIMARY KEY constraint)
-    await db.query(
+  const credited = await db.withTransaction(async (client) => {
+    const { rowCount } = await client.query(
       `INSERT INTO payments (session_id, user_id, amount_usd, gold_chips, royal_chips, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
+       VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (session_id) DO NOTHING`,
       [sessionId, userId, pkg.usd, pkg.gold, pkg.royal, Date.now()]
     );
-  } catch(e) {
-    if (e.code === '23505') return false; // duplicate — already credited
-    throw e;
+    if (!rowCount) return false; // already credited
+    await updateChips(userId, pkg.royal, pkg.gold, client);
+    return true;
+  });
+  if (credited) {
+    await rg.recordDeposit(userId, pkg.usd).catch(e => console.error('[Payment] deposit record failed:', e.message));
+    console.log(`[Payment] ${userId} credited ${pkg.gold} gold + ${pkg.royal} royal (session ${sessionId})`);
   }
-  try {
-    await updateChips(userId, pkg.royal, pkg.gold);
-  } catch(e) {
-    // Roll back the INSERT so Stripe can retry and re-process cleanly
-    await db.query('DELETE FROM payments WHERE session_id=$1', [sessionId]).catch(() => {});
-    throw e;
-  }
-  console.log(`[Payment] ${userId} credited ${pkg.gold} gold + ${pkg.royal} royal (session ${sessionId})`);
-  return true;
+  return credited;
 }
 
 // ── POST /api/payment/checkout ─────────────────────────────────────────────
@@ -72,6 +69,10 @@ router.post('/checkout', authMiddleware, async (req, res) => {
 
     const user = await getUser(req.user.id);
     if (!user) return res.status(404).json({ error: 'User not found.' });
+
+    // Self-exclusion and deposit limits apply to buying chips.
+    const allowed = await rg.checkDeposit(req.user.id, pkg.usd);
+    if (!allowed.ok) return res.status(403).json({ error: allowed.error });
 
     const session = await getStripe().checkout.sessions.create({
       mode: 'payment',
@@ -94,8 +95,8 @@ router.post('/checkout', authMiddleware, async (req, res) => {
         royalChips: String(pkg.royal),
       },
       customer_email: user.email,
-      success_url: `${SITE_URL}/rf.html?payment=success&sid={CHECKOUT_SESSION_ID}`,
-      cancel_url:  `${SITE_URL}/rf.html?payment=cancel`,
+      success_url: `${SITE_URL}/?payment=success&sid={CHECKOUT_SESSION_ID}`,
+      cancel_url:  `${SITE_URL}/?payment=cancel`,
       expires_at:  Math.floor(Date.now() / 1000) + 1800, // 30 min
     });
 
@@ -174,3 +175,4 @@ router.get('/verify/:sessionId', authMiddleware, async (req, res) => {
 });
 
 module.exports = router;
+module.exports.creditSession = creditSession;

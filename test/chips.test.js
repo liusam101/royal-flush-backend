@@ -1,70 +1,26 @@
-// Chips must never be created from nothing. Runs a real server against a
-// throwaway Postgres database:
-//   TEST_DATABASE_URL=postgres://user:pass@localhost/some_empty_db npm test
+// Chips must never be created from nothing.
+//   TEST_DATABASE_URL=postgres://user:pass@localhost/postgres npm test
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
-const path = require('node:path');
-const { Pool } = require('pg');
-const { io } = require('socket.io-client');
+const { startServer, last, emit, wait, opts, enabled } = require('./helpers');
 
-const DB_URL = process.env.TEST_DATABASE_URL;
-const opts   = { skip: !DB_URL && 'TEST_DATABASE_URL not set' };
-const PORT   = 3987, BASE = `http://127.0.0.1:${PORT}`, SECRET = 'test-only-admin-secret';
-const run    = Date.now().toString(36);
-const wait   = ms => new Promise(r => setTimeout(r, ms));
-let server, db, n = 0, log = '';
-const socks = [];
-
-before(async () => {
-  if (!DB_URL) return;
-  db = new Pool({ connectionString: DB_URL });
-  server = spawn(process.execPath, [path.join(__dirname, '../src/server.js')], {
-    env: { ...process.env, DATABASE_URL: DB_URL, DB_SSL: 'false', PORT, ADMIN_SECRET: SECRET, JWT_SECRET: 'test-only' },
-  });
-  for (const s of [server.stdout, server.stderr]) s.on('data', d => { log += d; });
-  for (let i = 0; i < 50 && !log.includes(`backend :${PORT}`); i++) await wait(200);
-  assert.ok(log.includes(`backend :${PORT}`), log);
-});
-after(async () => { socks.forEach(s => s.close()); server?.kill(); await db?.end(); });
-
-async function connect(token) {
-  const s = io(BASE, { auth: token ? { token } : {}, forceNew: true });
-  s.seen = {};
-  s.onAny((e, d) => { (s.seen[e] ||= []).push(d); });
-  socks.push(s);
-  await new Promise(r => s.on('connect', r));
-  await wait(200); // server attaches handlers after checking the token
-  return s;
-}
-async function player() {
-  const name = `p${run}${++n}`;
-  const r = await fetch(`${BASE}/api/auth/register`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-forwarded-for': `10.1.0.${n}` },
-    body: JSON.stringify({ username: name, email: `${name}@example.test`, password: 'test-password' }),
-  });
-  const { token, user } = await r.json();
-  return { name, token, id: user.id, sock: await connect(token) };
-}
-async function bal(p) {
-  const { rows: [u] } = await db.query('SELECT chips, gold_chips FROM users WHERE id=$1', [p.id]);
-  return { royal: Number(u.chips), gold: Number(u.gold_chips) };
-}
-const last = (s, e) => s.seen[e]?.at(-1);
-async function emit(s, e, d, ms = 400) { s.emit(e, d); await wait(ms); }
+let S, SECRET;
+const player = (...a) => S.player(...a), connect = (...a) => S.connect(...a), bal = (...a) => S.bal(...a);
+before(async () => { if (enabled) { S = await startServer(3987); SECRET = S.SECRET; } });
+after(async () => { await S?.stop(); });
 
 test('leaving or acting at a tournament table never pays tournament chips', opts, async () => {
   const ps = [];
   for (let i = 0; i < 6; i++) ps.push(await player());
   for (const p of ps) await emit(p.sock, 'sngJoin', { sngId: 'sng-micro', buyIn: 0.5, max: 6 }, 150);
-  await wait(11500);
+  await wait(6500);
   const { tableId, tournId } = last(ps[0].sock, 'sngTableReady');
   await emit(ps[0].sock, 'returnToTable', { tableId }); // asks for the current table state
   const state = last(ps[0].sock, 'tableState');
   const actor = ps.find(p => p.name === state.seats.find(s => s.acting).name);
   await emit(actor.sock, 'playerAction', { tableId, action: 'fold' });
   for (const p of ps.slice(0, 4)) await emit(p.sock, 'leaveTable', { tableId });
-  await wait(4500);
+  await wait(1500);
   for (const p of ps) assert.equal((await bal(p)).royal, 9.5);
   // The seats stay in play, so the tournament can still finish.
   assert.equal(last(ps[5].sock, 'tableState').seats.length, 6);
@@ -140,11 +96,13 @@ for (const [tableId, currency, buyIn] of [['midnight-velvet', 'royal', 10], ['mi
       const me = [a, b].find(p => p.name === seat.name);
       await emit(me.sock, 'playerAction', { tableId, action: seat.toCall > 0 ? 'call' : 'check' }, 120);
     }
-    const { rake } = last(a.sock, 'handResult');
-    await wait(500);
+    await wait(300);
     await emit(admin, 'adminKickPlayer', { secret: SECRET, socketId: a.sock.id });
     a.sock.close();
     await emit(b.sock, 'leaveTable', { tableId }, 700);
+    // Another hand may have been dealt meanwhile, so add up every rake.
+    const hands = new Map([...a.sock.seen.handResult, ...(b.sock.seen.handResult || [])].map(h => [JSON.stringify(h), h.rake]));
+    const rake = [...hands.values()].reduce((x, y) => x + y, 0);
     const end = (await bal(a))[currency] + (await bal(b))[currency];
     // Gold is whole chips, so a split pot may round down by one per player.
     assert.ok(end <= start - rake + 0.001 && end >= start - rake - (currency === 'gold' ? 2 : 0.001), `${start} → ${end}, rake ${rake}`);

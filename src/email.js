@@ -89,7 +89,9 @@ async function consumeToken(token, type) {
       if (entry.used)          return { ok: false, error: 'This link has already been used.' };
       if (Date.now() - parseInt(entry.created_at) > TOKEN_TTL)
         return { ok: false, error: 'This link has expired. Please request a new one.' };
-      await db.query('UPDATE email_tokens SET used=true WHERE token=$1', [token]);
+      // Only one of two simultaneous requests gets to use the link.
+      const claimed = await db.query('UPDATE email_tokens SET used=true WHERE token=$1 AND used=false RETURNING token', [token]);
+      if (!claimed.length)     return { ok: false, error: 'This link has already been used.' };
       return { ok: true, userId: entry.user_id, email: entry.email };
     }
   } catch(e) {
@@ -128,7 +130,7 @@ async function sendMail({ to, subject, html, text }) {
 // ── EMAIL VERIFICATION ─────────────────────────────────────────────────────
 async function sendVerificationEmail(userId, email, username) {
   const token = await makeToken('verify', userId, email);
-  const url   = `${SITE_URL}/rf.html?verify=${token}`;
+  const url   = `${SITE_URL}/?verify=${token}`;
   return sendMail({
     to:      email,
     subject: '✅ Verify your Royal Flush account',
@@ -170,7 +172,7 @@ async function sendOTPEmail(userId, email, username, code) {
 // ── PASSWORD RESET ─────────────────────────────────────────────────────────
 async function sendPasswordReset(userId, email, username) {
   const token = await makeToken('reset', userId, email);
-  const url   = `${SITE_URL}/rf.html?reset=${token}`;
+  const url   = `${SITE_URL}/?reset=${token}`;
   return sendMail({
     to:      email,
     subject: '🔑 Reset your Royal Flush password',

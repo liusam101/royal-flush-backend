@@ -4,6 +4,7 @@
 // ══════════════════════════════════════════════════════════════════════════
 const fs   = require('fs');
 const path = require('path');
+const db   = require('./db');
 
 const _DATA_BASE  = process.env.RAILWAY_ENVIRONMENT
   ? require('path').join('/tmp', 'rfdata')
@@ -31,14 +32,16 @@ try {
 // ── Active hand tracker ────────────────────────────────────────────────────
 const activeHands = {}; // tableId → ActiveHand
 
-function startHand(tableId, seats, blinds) {
+// `cards` is [{ socketId, cards }]: stored for dispute checks, admin eyes only.
+function startHand(tableId, seats, blinds, cards = []) {
   const handId = `H${String(++_handSeq).padStart(8,'0')}-${Date.now()}`;
   activeHands[tableId] = {
     handId,
     tableId,
     startTs:  Date.now(),
     blinds,   // { sb, bb }
-    seats:    seats.map(s => ({ name:s.name, socketId:s.socketId, startStack:s.stack })),
+    seats:    seats.map(s => ({ name:s.name, socketId:s.socketId, startStack:s.startStack ?? s.stack,
+      cards: (cards.find(c => c.socketId === s.socketId)?.cards || []).map(c => c.r + c.s) })),
     actions:  [],  // { ts, player, action, amount, pot, phase }
     board:    [],
     phase:    'preflop',
@@ -92,6 +95,12 @@ function endHand(tableId, result) {
 }
 
 function _persistHand(record) {
+  if (db.getPool()) {
+    db.query('INSERT INTO hands (hand_id, table_id, ts, players, record) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING',
+      [record.handId, record.tableId, record.startTs, record.seats.map(s => s.name), JSON.stringify(record)]
+    ).catch(e => console.error('[HandHistory] insert failed:', e.message));
+    return;
+  }
   try {
     const filename = `${record.handId}.json`;
     fs.writeFileSync(path.join(HISTORY_DIR, filename), JSON.stringify(record, null, 2));
@@ -117,54 +126,60 @@ function _saveIndex() {
 }
 
 // ── Query API ──────────────────────────────────────────────────────────────
-function getHand(handId) {
+async function getHand(handId) {
   if (!/^H\d{8}-\d+$/.test(handId)) return null;
-  // Check memory first
   const mem = _memCache.find(h => h.handId === handId);
   if (mem) return mem;
-  // Load from disk
+  if (db.getPool()) return (await db.queryOne('SELECT record FROM hands WHERE hand_id=$1', [handId]))?.record || null;
   try {
-    const raw = fs.readFileSync(path.join(HISTORY_DIR, `${handId}.json`), 'utf8');
-    return JSON.parse(raw);
+    return JSON.parse(fs.readFileSync(path.join(HISTORY_DIR, `${handId}.json`), 'utf8'));
   } catch(_) { return null; }
 }
 
-function getPlayerHands(playerName, limit=50) {
-  return _handIndex
-    .filter(h => h.players.includes(playerName))
-    .slice(-limit)
-    .reverse()
-    .map(h => getHand(h.handId))
-    .filter(Boolean);
+const _cap = (n, dflt) => Math.min(Math.max(1, parseInt(n) || dflt), 200);
+
+async function getPlayerHands(playerName, limit = 50) {
+  if (db.getPool()) {
+    return (await db.query('SELECT record FROM hands WHERE players @> ARRAY[$1]::text[] ORDER BY ts DESC LIMIT $2',
+      [String(playerName), _cap(limit, 50)])).map(r => r.record);
+  }
+  const hits = _handIndex.filter(h => h.players.includes(playerName)).slice(-_cap(limit, 50)).reverse();
+  return (await Promise.all(hits.map(h => getHand(h.handId)))).filter(Boolean);
 }
 
-function getTableHands(tableId, limit=20) {
-  return _handIndex
-    .filter(h => h.tableId === tableId)
-    .slice(-limit)
-    .reverse()
-    .map(h => getHand(h.handId))
-    .filter(Boolean);
+async function getTableHands(tableId, limit = 20) {
+  if (db.getPool()) {
+    return (await db.query('SELECT record FROM hands WHERE table_id=$1 ORDER BY ts DESC LIMIT $2',
+      [String(tableId), _cap(limit, 20)])).map(r => r.record);
+  }
+  const hits = _handIndex.filter(h => h.tableId === tableId).slice(-_cap(limit, 20)).reverse();
+  return (await Promise.all(hits.map(h => getHand(h.handId)))).filter(Boolean);
 }
 
 function getRecentHands(limit=50) {
   return _memCache.slice(-limit).reverse();
 }
 
-function getStats() {
-  const total = _handIndex.length;
-  const today = _handIndex.filter(h => h.ts > Date.now() - 86400000).length;
+async function getStats() {
+  if (db.getPool()) {
+    const [c] = await db.query('SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE ts > $1)::int AS today FROM hands', [Date.now() - 86400000]);
+    const top = await db.query(`SELECT record->>'winner' AS name, COUNT(*)::int AS wins FROM hands
+                                WHERE record->>'winner' IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 10`);
+    return { total: c.total, today: c.today, topWinners: top, cacheSize: _memCache.length };
+  }
   const winners = {};
-  _handIndex.forEach(h => { if(h.winner) winners[h.winner] = (winners[h.winner]||0)+1; });
-  const topWinners = Object.entries(winners)
-    .sort((a,b)=>b[1]-a[1]).slice(0,10)
-    .map(([name,wins])=>({name,wins}));
-  return { total, today, topWinners, cacheSize: _memCache.length };
+  _handIndex.forEach(h => { if (h.winner) winners[h.winner] = (winners[h.winner] || 0) + 1; });
+  return {
+    total: _handIndex.length,
+    today: _handIndex.filter(h => h.ts > Date.now() - 86400000).length,
+    topWinners: Object.entries(winners).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([name, wins]) => ({ name, wins })),
+    cacheSize: _memCache.length,
+  };
 }
 
 // Replay: get full action-by-action sequence for a hand
-function replayHand(handId) {
-  const hand = getHand(handId);
+async function replayHand(handId) {
+  const hand = await getHand(handId);
   if (!hand) return null;
   return {
     meta:    { handId: hand.handId, tableId: hand.tableId, startTs: hand.startTs, duration: hand.duration },

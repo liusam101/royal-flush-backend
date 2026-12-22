@@ -8,7 +8,7 @@ const crypto = require('crypto');
 const fs     = require('fs');
 const path   = require('path');
 
-const { JWT_SECRET } = require('./config');
+const { JWT_SECRET, isProd } = require('./config');
 const JWT_EXPIRY  = '30d';
 const SALT_ROUNDS = 12;
 
@@ -20,6 +20,12 @@ async function initAuth() {
   if (process.env.DATABASE_URL) {
     db = require('./db');
     useDB = await db.initDB();
+  }
+  // Never fall back to throwaway files in production: accounts made there would
+  // vanish. Exit so the host restarts us and we try the database again.
+  if (!useDB && isProd) {
+    console.error('[FATAL] No working database in production. Exiting.');
+    process.exit(1);
   }
   if (!useDB) console.log('[Auth] Using JSON file store (no DATABASE_URL)');
   else        console.log('[Auth] Using PostgreSQL');
@@ -76,11 +82,13 @@ function safeUser(u) {
   };
 }
 
-function makeToken(id, username) {
-  return jwt.sign({ id, username }, JWT_SECRET, { expiresIn: JWT_EXPIRY });
+function makeToken(id, username, version = 0) {
+  return jwt.sign({ id, username, v: version }, JWT_SECRET, { expiresIn: JWT_EXPIRY });
 }
 
 function validate({ username, email, password }) {
+  if ([username, email, password].some(v => v != null && typeof v !== 'string'))
+    return 'Please fill in every field.';
   if (!username || username.length < 3)
     return 'Username must be at least 3 characters.';
   if (username.length > 20)
@@ -144,7 +152,7 @@ async function register({ username, email, password }) {
 // LOGIN
 // ══════════════════════════════════════════════════════════════════════════
 async function login({ email, password }) {
-  if (!email || !password) return { ok: false, error: 'Please enter your email and password.' };
+  if (!email || !password || typeof email !== 'string' || typeof password !== 'string') return { ok: false, error: 'Please enter your email and password.' };
 
   let user;
   if (useDB) {
@@ -170,7 +178,7 @@ async function login({ email, password }) {
     saveUsers(users);
   }
 
-  return { ok: true, token: makeToken(user.id, user.username), user: safeUser(user) };
+  return { ok: true, token: makeToken(user.id, user.username, user.token_version || 0), user: safeUser(user) };
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -187,7 +195,8 @@ async function verifyTokenAsync(token) {
       const u = users[decoded.id];
       user = u && !u.banned ? u : null;
     }
-    return user ? safeUser(user) : null;
+    if (!user || (decoded.v || 0) !== (user.token_version || 0)) return null;
+    return safeUser(user);
   } catch(_) { return null; }
 }
 
@@ -256,6 +265,10 @@ async function getUser(id) {
   }
   const users = loadUsers();
   return users[id] ? safeUser(users[id]) : null;
+}
+
+async function unbanUsername(username) {
+  if (useDB) await db.query('UPDATE users SET banned=false WHERE LOWER(username)=LOWER($1)', [username]);
 }
 
 async function banUser(userId) {
@@ -332,10 +345,10 @@ async function verifyOTP(userId, code) {
 
 // ── Password reset ────────────────────────────────────────────────────────
 async function resetPassword(userId, newPassword) {
-  if (newPassword.length < 8) return { ok: false, error: 'Password must be at least 8 characters.' };
+  if (typeof newPassword !== 'string' || newPassword.length < 8) return { ok: false, error: 'Password must be at least 8 characters.' };
   const hash = await bcrypt.hash(newPassword, SALT_ROUNDS);
   if (useDB) {
-    await db.query('UPDATE users SET password_hash=$1 WHERE id=$2', [hash, userId]);
+    await db.query('UPDATE users SET password_hash=$1, token_version=token_version+1 WHERE id=$2', [hash, userId]);
   } else {
     const users = loadUsers();
     if (users[userId]) { users[userId].passwordHash = hash; saveUsers(users); }
@@ -393,6 +406,6 @@ async function authMiddleware(req, res, next) {
 
 module.exports = {
   initAuth, register, login, verifyToken, verifyTokenAsync,
-  getUser, updateChips, debitChips, banUser, getAllUsers, authMiddleware,
+  getUser, updateChips, debitChips, banUser, unbanUsername, getAllUsers, authMiddleware,
   verifyEmail, setOTP, verifyOTP, resetPassword, updateStats, JWT_SECRET
 };
