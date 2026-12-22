@@ -294,10 +294,12 @@ const tableManager = {
   },
 
   // Re-attach a reconnecting player's new socket to their existing seat.
-  reconnectPlayer(tableId, oldSocketId, newSocketId) {
+  // `takeover` moves the seat even if the old connection is still open (the player
+  // opened a second tab): the newest one gets it.
+  reconnectPlayer(tableId, oldSocketId, newSocketId, { takeover = false } = {}) {
     const t = tables[tableId];
     if (!t) return null;
-    const seat = t.seats.find(s => s.socketId === oldSocketId && s.disconnected);
+    const seat = t.seats.find(s => s.socketId === oldSocketId && (takeover || s.disconnected));
     if (!seat) return null;
     seat.socketId = newSocketId;
     seat.sitOut = false;

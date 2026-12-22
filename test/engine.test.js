@@ -54,3 +54,15 @@ test('hands rank in the right order', () => {
   for (let i = 1; i < order.length; i++)
     assert.ok(compareScore(bestFive(c(order[i - 1])).score, bestFive(c(order[i])).score) > 0, order[i - 1] + ' > ' + order[i]);
 });
+
+test('a break pauses play and then deals again by itself', async () => {
+  const t = make(3);
+  te.start(t.id, null); clearInterval(t.blindTimer);
+  const previous = te.onBreakEnd;
+  const ended = new Promise(r => { te.onBreakEnd = r; });
+  te.startBreak(t.id, 50, null);
+  assert.equal(te.isOnBreak(t.id), true);
+  assert.equal(await ended, t.id);
+  assert.equal(te.isOnBreak(t.id), false);
+  te.onBreakEnd = previous;
+});

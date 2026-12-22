@@ -12,7 +12,7 @@ const inst = (db, id, { currency = 'royal', buyIn = 1, stack = 1000, reentries =
 before(async () => {
   if (!enabled) return;
   S = await startServer(3988, { seed: async (db) => {
-    await inst(db, 'two-tables'); await inst(db, 'offline'); await inst(db, 'gold', { currency: 'gold', buyIn: 25 });
+    await inst(db, 'two-tables'); await inst(db, 'offline'); await inst(db, 'tabs'); await inst(db, 'both'); await inst(db, 'gold', { currency: 'gold', buyIn: 25 });
     await inst(db, 'late', { reentries: 1, stack: 1000 }); await inst(db, 'cancelled', { currency: 'gold', buyIn: 1000 });
   } });
 });
@@ -107,6 +107,36 @@ test('late entry and re-entry get a seat, add to the pool, and respect the limit
     await emit(out.sock, 'tournReenter', { tournId: 'late' });
     if (last(out.sock, 'tournReentered')) assert.equal((await S.bal(out)).royal, before - 1);
   }
+});
+
+test('a second tab takes over the seat with its cards, and the player can still bust', opts, async () => {
+  const a = await admin(), ps = []; for (let i = 0; i < 2; i++) { ps.push(await S.player()); await emit(ps[i].sock, 'tournRegister', { tournId: 'tabs' }, 80); }
+  await emit(a, 'adminStartTournament', { secret: S.SECRET, tournId: 'tabs' }, 500);
+  const first = ps[0].sock, dealt = last(first, 'dealCards').cards;
+  ps[0].sock = await S.connect(ps[0].token);
+  await wait(200);
+  assert.deepEqual(last(ps[0].sock, 'dealCards').cards, dealt);
+  assert.equal(last(ps[0].sock, 'tournReconnected').name, 'tabs');
+  assert.equal(last(first, 'leaveConfirmed').movedTo, 'another window');
+  ps.forEach(p => autoplay(p, 'tabs', 1));
+  await emit(ps[0].sock, 'returnToTable', { tableId: 'tabs_table0' });
+  await until(async () => (await S.db.query(`SELECT 1 FROM tournaments WHERE id='tabs' AND status='finished'`)).rowCount, 60000, 'the tournament to finish');
+});
+
+test('leaving one table does not take you away from another', opts, async () => {
+  const a = await admin(), ps = []; for (let i = 0; i < 2; i++) { ps.push(await S.player(30)); await emit(ps[i].sock, 'tournRegister', { tournId: 'both' }, 80); }
+  const c = await S.player(30);
+  for (const p of [ps[0], c]) await emit(p.sock, 'joinTable', { tableId: 'midnight-velvet', buyIn: 10 }, 100);
+  await wait(1500);
+  await emit(a, 'adminStartTournament', { secret: S.SECRET, tournId: 'both' }, 300);
+  await emit(ps[0].sock, 'requestLeave', { tableId: 'midnight-velvet' }, 100);   // mid-hand: waits
+  // The tournament hand ends first. That must not use up the request.
+  const turn = () => last(ps[1].sock, 'tableState').seats.find(s => s.acting)?.name;
+  await emit((turn() === ps[0].name ? ps[0] : ps[1]).sock, 'playerAction', { tableId: 'both_table0', action: 'fold' }, 1200);
+  const who = [ps[0], c].find(p => p.name === last(c.sock, 'tableState').seats.find(s => s.acting).name);
+  await emit(who.sock, 'playerAction', { tableId: 'midnight-velvet', action: 'fold' }, 1500);
+  assert.deepEqual(ps[0].sock.seen.leaveConfirmed.map(l => l.tableId), ['midnight-velvet']);
+  assert.equal(last(ps[1].sock, 'tableState').seats.find(s => s.name === ps[0].name).sitOut, false);
 });
 
 test('cancelling through the admin API refunds everyone in the right currency', opts, async () => {
