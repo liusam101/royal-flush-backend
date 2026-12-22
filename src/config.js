@@ -17,6 +17,7 @@ function required(name) {
 }
 
 module.exports = {
+  isProd,
   ADMIN_SECRET: required('ADMIN_SECRET'),
   JWT_SECRET:   required('JWT_SECRET'),
 };

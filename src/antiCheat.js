@@ -616,6 +616,13 @@ antiCheat.onConnect = (socketId, userId, playerName, ip, fingerprint) => {
   return { blocked:false };
 };
 
+// Ban lookup only: no tracking, no alerts. For people who aren't signed in yet.
+antiCheat.checkBan = ({ ip, name }) => {
+  if (ip && bannedIPs.has(ip)) return { blocked: true, reason: 'IP address is banned' };
+  if (name && bannedNames.has(String(name).toLowerCase())) return { blocked: true, reason: 'Username is banned' };
+  return { blocked: false };
+};
+
 antiCheat.onFingerprint = (socketId, userId, fingerprint) => {
   checkFingerprint(socketId, userId, fingerprint);
 };

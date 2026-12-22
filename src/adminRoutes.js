@@ -7,6 +7,7 @@ const { tableManager }       = require('./tableManager');
 const { tournamentEngine }   = require('./tournamentEngine');
 const { antiCheat }          = require('./antiCheat');
 const db                     = require('./db');
+const { unbanUsername }      = require('./auth');
 
 const { ADMIN_SECRET } = require('./config');
 
@@ -59,11 +60,9 @@ router.post('/tournaments', auth, (req, res) => {
   res.json({ ok:true, tournament: tournamentEngine.getState(t.id) });
 });
 
-router.post('/tournaments/:id/start', auth, (req, res) => {
-  const result = tournamentEngine.start(req.params.id, req.io);
-  if (!result.ok) return res.status(400).json(result);
-  req.io?.emit('tournStarted', tournamentEngine.getState(req.params.id));
-  res.json({ ok:true, ...result });
+router.post('/tournaments/:id/start', auth, async (req, res) => {
+  const result = await req.tourn.start(req.params.id); // creates the tables and seats everyone
+  res.status(result.ok ? 200 : 400).json(result);
 });
 
 router.post('/tournaments/:id/pause', auth, (req, res) => {
@@ -73,18 +72,23 @@ router.post('/tournaments/:id/pause', auth, (req, res) => {
 });
 
 router.post('/tournaments/:id/resume', auth, (req, res) => {
-  tournamentEngine.resume(req.params.id, req.io);
+  req.tourn.resume(req.params.id);
   req.io?.emit('tournResumed', { id:req.params.id });
   res.json({ ok:true });
 });
 
-router.post('/tournaments/:id/cancel', auth, (req, res) => {
-  tournamentEngine.cancel(req.params.id);
-  req.io?.emit('tournCancelled', { id:req.params.id });
-  res.json({ ok:true });
+// Cancelling refunds everyone still owed something. Deleting cancels first.
+router.post('/tournaments/:id/cancel', auth, async (req, res) => {
+  const result = await req.tourn.cancel(req.params.id);
+  res.status(result.ok ? 200 : 400).json(result);
 });
 
-router.delete('/tournaments/:id', auth, (req, res) => {
+router.delete('/tournaments/:id', auth, async (req, res) => {
+  const t = tournamentEngine.get(req.params.id);
+  if (t && t.status !== 'finished' && t.status !== 'cancelled') {
+    const result = await req.tourn.cancel(req.params.id);
+    if (!result.ok) return res.status(500).json(result);
+  }
   tournamentEngine.delete(req.params.id);
   res.json({ ok:true });
 });
@@ -113,28 +117,22 @@ router.post('/players/broadcast', auth, (req, res) => {
 // ── Hand History ─────────────────────────────────────────────────────────────
 const handHistory = require('./handHistory');
 
-router.get('/hands', auth, (req, res) => {
-  const { player, table, limit=50 } = req.query;
-  if (player) return res.json(handHistory.getPlayerHands(player, parseInt(limit)));
-  if (table)  return res.json(handHistory.getTableHands(table, parseInt(limit)));
-  res.json(handHistory.getRecentHands(parseInt(limit)));
-});
-
-router.get('/hands/stats', auth, (req, res) => {
-  res.json(handHistory.getStats());
-});
-
-router.get('/hands/:handId', auth, (req, res) => {
-  const hand = handHistory.getHand(req.params.handId);
-  if (!hand) return res.status(404).json({ error: 'Hand not found' });
-  res.json(hand);
-});
-
-router.get('/hands/:handId/replay', auth, (req, res) => {
-  const replay = handHistory.replayHand(req.params.handId);
-  if (!replay) return res.status(404).json({ error: 'Hand not found' });
-  res.json(replay);
-});
+const send = (fn) => async (req, res) => {
+  try {
+    const data = await fn(req);
+    if (data == null) return res.status(404).json({ error: 'Hand not found' });
+    res.json(data);
+  } catch (e) { console.error('[Admin hands]', e.message); res.status(500).json({ error: 'Server error' }); }
+};
+router.get('/hands', auth, send((req) => {
+  const { player, table, limit } = req.query;
+  if (player) return handHistory.getPlayerHands(player, limit);
+  if (table)  return handHistory.getTableHands(table, limit);
+  return handHistory.getRecentHands(parseInt(limit) || 50);
+}));
+router.get('/hands/stats', auth, send(() => handHistory.getStats()));
+router.get('/hands/:handId', auth, send((req) => handHistory.getHand(req.params.handId)));
+router.get('/hands/:handId/replay', auth, send((req) => handHistory.replayHand(req.params.handId)));
 
 // ── Anti-Cheat ──────────────────────────────────────────────────────────────
 router.get('/anticheat', auth, (req, res) => {
@@ -163,6 +161,8 @@ router.post('/anticheat/alerts/:alertId/review', auth, (req, res) => {
 
 router.post('/anticheat/ban', auth, async (req, res) => {
   const { type, value, reason } = req.body; // type: 'ip'|'name'|'fp'
+  if (!['ip', 'name', 'fp'].includes(type) || typeof value !== 'string' || !value.trim())
+    return res.status(400).json({ error: 'type (ip, name or fp) and value are required' });
   try {
     if (type === 'ip')   await antiCheat.banIP(value, reason);
     if (type === 'name') await antiCheat.banName(value, reason);
@@ -185,8 +185,7 @@ router.post('/anticheat/ban', auth, async (req, res) => {
       const socks = antiCheat.socketsMatchingBan(type, value);
       for (const sid of socks) {
         req.io?.to(sid).emit('kicked', { reason: 'Account banned' });
-        const { affected } = tableManager.removePlayer(sid);
-        affected?.forEach(tid => req.io?.to(tid).emit('tableState', tableManager.getTableState(tid)));
+        await req.ejectSocket(sid); // settles their chips
         req.io?.sockets?.sockets?.get(sid)?.disconnect(true);
         ejected++;
       }
@@ -202,7 +201,7 @@ router.delete('/anticheat/ban', auth, async (req, res) => {
   const { type, value } = req.body;
   try {
     if (type === 'ip')   await antiCheat.unbanIP(value);
-    if (type === 'name') await antiCheat.unbanName(value);
+    if (type === 'name') { await antiCheat.unbanName(value); await unbanUsername(value); }
     if (type === 'fp')   await antiCheat.unbanFP(value);
     res.json({ ok: true });
   } catch (e) {

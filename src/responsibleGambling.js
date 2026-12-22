@@ -130,112 +130,107 @@ async function saveUserRG(userId, rg) {
   _saveFile(data);
 }
 
-// ── Check if user can play ─────────────────────────────────────────────────
-async function checkRGLimits(userId, buyInAmount) {
-  if (!userId) return { ok: true }; // guest — no limits
+// Limits are read, changed and written back, so run those one at a time per user.
+// Otherwise a loss being recorded could overwrite a self-exclusion.
+const _tails = new Map();
+function _serial(fn) {
+  return (userId, ...args) => {
+    const run  = (_tails.get(userId) || Promise.resolve()).then(() => fn(userId, ...args));
+    const tail = run.catch(() => {});
+    _tails.set(userId, tail);
+    tail.then(() => { if (_tails.get(userId) === tail) _tails.delete(userId); });
+    return run;
+  };
+}
+
+const DAY = 86400000, WEEK = 7 * DAY, MONTH = 30 * DAY;
+const _sumSince = (list, ms) => list.filter(x => Date.now() - x.ts < ms).reduce((a, x) => a + x.amount, 0);
+
+// ── Is this player excluded or cooling off? ────────────────────────────────
+async function checkExcluded(userId) {
   const rg  = await getUserRG(userId);
   const now = Date.now();
-
-  // Self-exclusion
-  if (rg.selfExcluded) {
-    if (rg.selfExcludeUntil && now > rg.selfExcludeUntil) {
-      rg.selfExcluded = false; rg.selfExcludeUntil = null;
-      await saveUserRG(userId, rg);
-    } else {
-      const until = rg.selfExcludeUntil
-        ? `until ${new Date(rg.selfExcludeUntil).toLocaleDateString()}`
-        : 'permanently';
-      return { ok: false, error: `Your account is self-excluded ${until}. Contact support to appeal.` };
-    }
+  if (rg.selfExcluded && !(rg.selfExcludeUntil && now > rg.selfExcludeUntil)) {
+    const until = rg.selfExcludeUntil
+      ? `until ${new Date(rg.selfExcludeUntil).toLocaleDateString()}`
+      : 'permanently';
+    return { ok: false, error: `Your account is self-excluded ${until}. Contact support to appeal.` };
   }
-
-  // Cooling-off period
   if (rg.cooloffUntil && now < rg.cooloffUntil) {
     const hrs = Math.ceil((rg.cooloffUntil - now) / 3600000);
     return { ok: false, error: `Cooling-off period active — ${hrs} hour(s) remaining.` };
   }
-
-  // Deposit/buy-in limits
-  if (buyInAmount > 0) {
-    const day   = 86400000, week = 604800000, month = 2592000000;
-    const depDay   = rg.deposits.filter(d=>now-d.ts<day  ).reduce((a,d)=>a+d.amount,0);
-    const depWeek  = rg.deposits.filter(d=>now-d.ts<week ).reduce((a,d)=>a+d.amount,0);
-    const depMonth = rg.deposits.filter(d=>now-d.ts<month).reduce((a,d)=>a+d.amount,0);
-
-    if (rg.depositDaily   !== null && depDay   + buyInAmount > rg.depositDaily)
-      return { ok: false, error: `Daily deposit limit reached ($${rg.depositDaily}). Resets tomorrow.` };
-    if (rg.depositWeekly  !== null && depWeek  + buyInAmount > rg.depositWeekly)
-      return { ok: false, error: `Weekly deposit limit reached ($${rg.depositWeekly}).` };
-    if (rg.depositMonthly !== null && depMonth + buyInAmount > rg.depositMonthly)
-      return { ok: false, error: `Monthly deposit limit reached ($${rg.depositMonthly}).` };
-
-    // Loss limit — check today's losses BEFORE allowing buy-in
-    if (rg.lossDaily !== null) {
-      const lostToday = rg.losses.filter(l=>now-l.ts<day).reduce((a,l)=>a+l.amount,0);
-      if (lostToday >= rg.lossDaily)
-        return { ok: false, error: `Daily loss limit of $${rg.lossDaily} reached. Come back tomorrow.` };
-    }
-
-    // All checks passed — record this buy-in as a deposit
-    rg.deposits.push({ ts: now, amount: buyInAmount });
-    if (rg.deposits.length > 1000) rg.deposits = rg.deposits.slice(-1000);
-    await saveUserRG(userId, rg);
-  }
-
   return { ok: true };
 }
 
-// ── Record a loss ─────────────────────────────────────────────────────────
-async function recordLoss(userId, amount) {
-  if (!userId || amount <= 0) return;
-  const rg = await getUserRG(userId);
-  rg.losses.push({ ts: Date.now(), amount });
-  if (rg.losses.length > 1000) rg.losses = rg.losses.slice(-1000);
-  await saveUserRG(userId, rg);
+// ── May this player put real money in play? (tables and tournaments) ───────
+async function checkCanPlay(userId) {
+  const excluded = await checkExcluded(userId);
+  if (!excluded.ok) return excluded;
+  const rg = await applyPendingLimits(userId);
+  if (rg.lossDaily !== null && _sumSince(rg.losses, DAY) >= rg.lossDaily)
+    return { ok: false, error: `Daily loss limit of $${rg.lossDaily} reached. Come back tomorrow.` };
+  return { ok: true };
 }
+
+// ── May this player buy chips? ─────────────────────────────────────────────
+async function checkDeposit(userId, amount) {
+  const excluded = await checkExcluded(userId);
+  if (!excluded.ok) return excluded;
+  const rg = await applyPendingLimits(userId);
+  for (const [limit, ms, name] of [[rg.depositDaily, DAY, 'Daily'], [rg.depositWeekly, WEEK, 'Weekly'], [rg.depositMonthly, MONTH, 'Monthly']]) {
+    if (limit !== null && _sumSince(rg.deposits, ms) + amount > limit)
+      return { ok: false, error: `This purchase would go over your ${name.toLowerCase()} deposit limit of $${limit}.` };
+  }
+  return { ok: true };
+}
+
+const recordDeposit = _serial(async (userId, amount) => {
+  const rg = await getUserRG(userId);
+  rg.deposits = [...rg.deposits, { ts: Date.now(), amount }].slice(-1000);
+  await saveUserRG(userId, rg);
+});
+
+// ── Record a loss ─────────────────────────────────────────────────────────
+const recordLoss = _serial(async (userId, amount) => {
+  if (!(amount > 0)) return;
+  const rg = await getUserRG(userId);
+  rg.losses = [...rg.losses, { ts: Date.now(), amount }].slice(-1000);
+  await saveUserRG(userId, rg);
+});
 
 // ── Session tracking ───────────────────────────────────────────────────────
 const activeSessions = {}; // userId → { startTs, tableId }
 
 function startSession(userId, tableId) {
-  if (!userId) return;
+  if (!userId || activeSessions[userId]) return; // a second table doesn't restart the clock
   activeSessions[userId] = { startTs: Date.now(), tableId };
 }
 
-async function endSession(userId) {
-  if (!userId || !activeSessions[userId]) return;
+const endSession = _serial(async (userId) => {
   const sess = activeSessions[userId];
+  if (!sess) return;
+  delete activeSessions[userId];
   const dur  = Math.floor((Date.now() - sess.startTs) / 60000);
   const rg   = await getUserRG(userId);
-  rg.sessions.push({ ts: sess.startTs, durationMins: dur });
-  if (rg.sessions.length > 500) rg.sessions = rg.sessions.slice(-500);
+  rg.sessions = [...rg.sessions, { ts: sess.startTs, durationMins: dur }].slice(-500);
   await saveUserRG(userId, rg);
-  delete activeSessions[userId];
-}
-
-function checkSessionLimit(userId) {
-  if (!userId || !activeSessions[userId]) return { ok: true };
-  // sessionMins checked synchronously against in-memory start time.
-  // We still need the limit from DB, so callers that need this should
-  // use checkSessionLimitAsync instead.
-  return { ok: true };
-}
+});
 
 async function checkSessionLimitAsync(userId) {
   if (!userId || !activeSessions[userId]) return { ok: true };
   const rg = await getUserRG(userId);
-  if (!rg.sessionMins) return { ok: true };
+  if (!activeSessions[userId]) return { ok: true };
   const elapsed = Math.floor((Date.now() - activeSessions[userId].startTs) / 60000);
-  if (elapsed >= rg.sessionMins) {
+  if (rg.sessionMins && elapsed >= rg.sessionMins) {
     return { ok: false, error: `Session limit reached (${rg.sessionMins} minutes). Take a break!`, elapsed };
   }
   return { ok: true, elapsed, limit: rg.sessionMins };
 }
 
 // ── Set limits ─────────────────────────────────────────────────────────────
-// Limits can only be DECREASED immediately.
-// Increases take 24h to take effect (legal requirement).
-async function setLimits(userId, newLimits) {
+// Tightening a limit is immediate. Raising or removing one takes 24 hours.
+const setLimits = _serial(async (userId, newLimits) => {
   const rg  = await getUserRG(userId);
   const now = Date.now();
   const changes = [];
@@ -243,15 +238,17 @@ async function setLimits(userId, newLimits) {
   const limitFields = ['depositDaily','depositWeekly','depositMonthly','lossDaily','sessionMins'];
   for (const field of limitFields) {
     if (newLimits[field] === undefined) continue;
-    const parsed = newLimits[field] === null ? null : parseFloat(newLimits[field]);
-    const newVal = (parsed === null || (Number.isFinite(parsed) && parsed > 0)) ? parsed : null;
+    const newVal = newLimits[field] === null ? null : Number(newLimits[field]);
+    if (newVal !== null && !(Number.isFinite(newVal) && newVal > 0))
+      return { ok: false, error: 'Limits must be a number above zero.' };
     const oldVal = rg[field];
-    if (oldVal === null || newVal === null || newVal <= oldVal) {
+    if (oldVal === null || (newVal !== null && newVal <= oldVal)) {
       rg[field] = newVal;
+      if (rg.pendingLimits) delete rg.pendingLimits[field]; // a tighter limit cancels a queued increase
       changes.push({ field, value: newVal, effective: 'immediately' });
     } else {
       if (!rg.pendingLimits) rg.pendingLimits = {};
-      rg.pendingLimits[field] = { value: newVal, applyAt: now + 86400000 };
+      rg.pendingLimits[field] = { value: newVal, applyAt: now + DAY };
       changes.push({ field, value: newVal, effective: '24 hours' });
     }
   }
@@ -263,10 +260,10 @@ async function setLimits(userId, newLimits) {
 
   await saveUserRG(userId, rg);
   return { ok: true, changes };
-}
+});
 
 // ── Apply pending limit increases ─────────────────────────────────────────
-async function applyPendingLimits(userId) {
+const applyPendingLimits = _serial(async (userId) => {
   const rg  = await getUserRG(userId);
   if (!rg.pendingLimits) return rg;
   const now = Date.now();
@@ -281,26 +278,30 @@ async function applyPendingLimits(userId) {
   if (Object.keys(rg.pendingLimits).length === 0) delete rg.pendingLimits;
   if (changed) await saveUserRG(userId, rg);
   return rg;
-}
+});
 
 // ── Self-exclusion ────────────────────────────────────────────────────────
-async function selfExclude(userId, days) {
+// Neither of these can be used to shorten one that is already running.
+const selfExclude = _serial(async (userId, days) => {
   const safeDays = (Number.isFinite(days) && days > 0) ? Math.floor(days) : null;
-  const rg = await getUserRG(userId);
-  rg.selfExcluded    = true;
-  rg.selfExcludeUntil = safeDays ? Date.now() + (safeDays * 86400000) : null;
+  const rg  = await getUserRG(userId);
+  const now = Date.now();
+  const active    = rg.selfExcluded && !(rg.selfExcludeUntil && now > rg.selfExcludeUntil);
+  const permanent = !safeDays || (active && !rg.selfExcludeUntil);
+  rg.selfExcluded = true;
+  rg.selfExcludeUntil = permanent ? null : Math.max(now + safeDays * DAY, active ? rg.selfExcludeUntil : 0);
   await saveUserRG(userId, rg);
-  return { ok: true, permanent: !safeDays, until: rg.selfExcludeUntil };
-}
+  return { ok: true, permanent, until: rg.selfExcludeUntil };
+});
 
 // ── Cooling-off period ────────────────────────────────────────────────────
-async function setCooloff(userId, hours) {
+const setCooloff = _serial(async (userId, hours) => {
   const safeHours = (Number.isFinite(hours) && hours > 0) ? Math.min(hours, 168) : 24;
   const rg = await getUserRG(userId);
-  rg.cooloffUntil = Date.now() + (safeHours * 3600000);
+  rg.cooloffUntil = Math.max(rg.cooloffUntil || 0, Date.now() + safeHours * 3600000);
   await saveUserRG(userId, rg);
   return { ok: true, until: rg.cooloffUntil };
-}
+});
 
 // ── Get user's RG status ──────────────────────────────────────────────────
 async function getRGStatus(userId) {
@@ -333,7 +334,7 @@ async function getRGStatus(userId) {
 }
 
 module.exports = {
-  checkRGLimits, recordLoss, startSession, endSession,
-  checkSessionLimit, checkSessionLimitAsync, setLimits, selfExclude, setCooloff,
+  checkExcluded, checkCanPlay, checkDeposit, recordDeposit, recordLoss,
+  startSession, endSession, checkSessionLimitAsync, setLimits, selfExclude, setCooloff,
   getRGStatus, getUserRG,
 };

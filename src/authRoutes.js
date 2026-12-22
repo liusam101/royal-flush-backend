@@ -1,7 +1,7 @@
 const express = require('express');
 const router  = express.Router();
 const { register, login, verifyTokenAsync, getUser, getAllUsers, banUser,
-        authMiddleware, verifyEmail, setOTP, verifyOTP, resetPassword, updateStats, updateChips } = require('./auth');
+        authMiddleware, verifyEmail, setOTP, verifyOTP, resetPassword } = require('./auth');
 const crypto = require('crypto');
 const { query: dbQuery, queryOne } = require('./db');
 const { sendVerificationEmail, sendOTPEmail, sendPasswordReset, consumeToken } = require('./email');
@@ -14,6 +14,7 @@ const { antiCheat } = require('./antiCheat');
 const { ADMIN_SECRET } = require('./config');
 
 const _otpCooldown  = new Map(); // userId → timestamp of last send
+const _resetCooldown = new Map(); // userId → timestamp of last reset email
 const _otpAttempts  = new Map(); // userId → { count, resetAt } — brute-force guard
 const OTP_MAX_TRIES = 10;
 const OTP_WINDOW_MS = 10 * 60 * 1000; // 10 minutes (matches OTP TTL)
@@ -38,7 +39,7 @@ router.post('/register', async (req, res) => {
       return res.status(429).json({ error: 'Too many accounts created from this network. Try again later.' });
     rAtt.count++;
     _registerAttempts.set(ip, rAtt);
-    const acCheck = antiCheat.onConnect('reg-'+Date.now(), username, ip);
+    const acCheck = antiCheat.checkBan({ ip, name: username });
     if (acCheck.blocked) return res.status(403).json({ error: 'Registration not available.' });
     const result = await register({ username, email, password });
     if (!result.ok) return res.status(400).json({ error: result.error });
@@ -146,13 +147,15 @@ router.post('/resend-verification', authMiddleware, async (req, res) => {
 router.post('/forgot-password', async (req, res) => {
   try {
     const { email } = req.body;
-    if (!email) return res.status(400).json({ error: 'Email required.' });
+    if (!email || typeof email !== 'string') return res.status(400).json({ error: 'Email required.' });
     // Direct indexed query — no full table scan
     const user = await queryOne(
       'SELECT id, email, username FROM users WHERE email=$1 AND banned=false',
       [email.toLowerCase()]
     );
-    if (user) {
+    // At most one email a minute per account, so this can't be used to spam someone.
+    if (user && Date.now() - (_resetCooldown.get(user.id) || 0) > 60_000) {
+      _resetCooldown.set(user.id, Date.now());
       await sendPasswordReset(user.id, user.email, user.username);
     }
     res.json({ ok: true, message: 'If that email is registered, a reset link has been sent.' });
@@ -187,7 +190,16 @@ router.post('/ban', async (req, res) => {
   const key = req.headers['x-admin-key'] || req.query.key;
   if (key !== (ADMIN_SECRET))
     return res.status(401).json({ error: 'Unauthorized' });
-  try { res.json({ ok: await banUser(req.body.userId) }); }
+  try {
+    const ok = await banUser(req.body.userId);
+    for (const s of req.io.sockets.sockets.values()) {
+      if (s.userId !== req.body.userId) continue;
+      s.emit('kicked', { reason: 'Account banned' });
+      await req.ejectSocket(s.id);
+      s.disconnect(true);
+    }
+    res.json({ ok });
+  }
   catch(e) { res.status(500).json({ error: 'Server error' }); }
 });
 
@@ -217,42 +229,45 @@ router.post('/rg/self-exclude', authMiddleware, async (req, res) => {
 router.post('/rg/cooloff', authMiddleware, async (req, res) => {
   try {
     const { hours = 24 } = req.body;
-    const result = await rg.setCooloff(req.user.id, Math.min(hours, 168));
+    const result = await rg.setCooloff(req.user.id, Math.min(Number(hours) || 24, 168));
     res.json(result);
   } catch(e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // ── Social features ──────────────────────────────────────────────────────
 const social = require('./socialFeatures');
+const { getUserAchievements } = require('./achievements');
 
-router.get('/sessions', authMiddleware, (req, res) => {
-  try { res.json({ ok: true, sessions: social.getUserSessions(req.user.id) }); }
+router.get('/sessions', authMiddleware, async (req, res) => {
+  try { res.json({ ok: true, sessions: await social.getUserSessions(req.user.id) }); }
   catch(e) { res.status(500).json({ error: 'Server error' }); }
 });
 
-router.post('/sessions/start', authMiddleware, (req, res) => {
+router.post('/sessions/start', authMiddleware, async (req, res) => {
   try {
-    const id = social.startUserSession(req.user.id, req.body);
+    const id = await social.startUserSession(req.user.id, req.body);
     res.json({ ok: true, sessionId: id });
   } catch(e) { res.status(500).json({ error: 'Server error' }); }
 });
 
-router.post('/sessions/end', authMiddleware, (req, res) => {
+router.post('/sessions/end', authMiddleware, async (req, res) => {
   try {
-    social.endUserSession(req.user.id, req.body.sessionId, req.body);
+    await social.endUserSession(req.user.id, req.body.sessionId, req.body);
     res.json({ ok: true });
   } catch(e) { res.status(500).json({ error: 'Server error' }); }
 });
 
-router.get('/achievements', authMiddleware, (req, res) => {
-  try { res.json({ ok: true, achievements: social.getUserAchievements(req.user.id) }); }
-  catch(e) { res.status(500).json({ error: 'Server error' }); }
+router.get('/achievements', authMiddleware, async (req, res) => {
+  try {
+    const list = await getUserAchievements(req.user.id);
+    res.json({ ok: true, achievements: list.map(a => ({ ...a, desc: a.description, earned: a.unlocked })) });
+  } catch(e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // ── Friends ──────────────────────────────────────────────────────────────
 router.get('/friends', authMiddleware, async (req, res) => {
   try {
-    const friendIds = social.getFriends(req.user.id);
+    const friendIds = await social.getFriends(req.user.id);
     if (!friendIds.length) return res.json({ ok: true, friends: [] });
     // Targeted query — only fetch the specific friend users, not all users
     const rows = await dbQuery(
@@ -279,7 +294,7 @@ router.post('/friends/add', authMiddleware, async (req, res) => {
     );
     if (!friend) return res.status(404).json({ error: 'Player not found' });
     if (friend.id === req.user.id) return res.status(400).json({ error: "Can't add yourself" });
-    const result = social.addFriend(req.user.id, friend.id);
+    const result = await social.addFriend(req.user.id, friend.id);
     if (!result.ok) return res.status(400).json({ error: result.error });
     res.json({ ok: true, friend: { id: friend.id, username: friend.username } });
   } catch(e) { res.status(500).json({ error: 'Server error' }); }
@@ -288,16 +303,16 @@ router.post('/friends/add', authMiddleware, async (req, res) => {
 router.post('/friends/remove', authMiddleware, async (req, res) => {
   try {
     const { friendId } = req.body;
-    social.removeFriend(req.user.id, friendId);
+    await social.removeFriend(req.user.id, friendId);
     res.json({ ok: true });
   } catch(e) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // ── Avatar ───────────────────────────────────────────────────────────────
-router.post('/avatar', authMiddleware, (req, res) => {
+router.post('/avatar', authMiddleware, async (req, res) => {
   try {
     const { image } = req.body;
-    const result = social.saveAvatar(req.user.id, image);
+    const result = await social.saveAvatar(req.user.id, image);
     if (!result.ok) return res.status(400).json({ error: result.error });
     res.json({ ok: true });
   } catch(e) { res.status(500).json({ error: 'Server error' }); }
@@ -305,7 +320,7 @@ router.post('/avatar', authMiddleware, (req, res) => {
 
 router.get('/avatar/:userId', async (req, res) => {
   try {
-    const avatar = social.getAvatar(req.params.userId);
+    const avatar = await social.getAvatar(req.params.userId);
     res.json({ ok: true, avatar });
   } catch(e) { res.status(500).json({ error: 'Server error' }); }
 });
@@ -314,7 +329,7 @@ router.post('/avatars', async (req, res) => {
   try {
     const { userIds } = req.body;
     if (!Array.isArray(userIds)) return res.status(400).json({ error: 'userIds required' });
-    res.json({ ok: true, avatars: social.getAvatars(userIds.slice(0, 50)) });
+    res.json({ ok: true, avatars: await social.getAvatars(userIds.slice(0, 50)) });
   } catch(e) { res.status(500).json({ error: 'Server error' }); }
 });
 
@@ -341,11 +356,11 @@ router.post('/daily-bonus/claim', authMiddleware, async (req, res) => {
     // double-claim from race conditions and from clock-skew across replicas.
     const rows = await dbQuery(
       `UPDATE users
-         SET last_bonus_at = NOW()
+         SET last_bonus_at = NOW(), gold_chips = gold_chips + $2
        WHERE id = $1
          AND (last_bonus_at IS NULL OR last_bonus_at < NOW() - INTERVAL '24 hours')
        RETURNING EXTRACT(EPOCH FROM NOW()) * 1000 AS claimed_ms`,
-      [req.user.id]
+      [req.user.id, DAILY_GOLD]
     );
     if (!rows.length) {
       // Compute nextClaimAt so the client can display a countdown.
@@ -353,7 +368,6 @@ router.post('/daily-bonus/claim', authMiddleware, async (req, res) => {
       const last = cur?.last_bonus_at ? new Date(cur.last_bonus_at).getTime() : 0;
       return res.status(400).json({ error: 'Bonus not ready yet', nextClaimAt: last + 24*3600*1000 });
     }
-    await updateChips(req.user.id, 0, DAILY_GOLD).catch(()=>{});
     const claimedMs = Number(rows[0].claimed_ms);
     res.json({ ok: true, reward: DAILY_GOLD, nextClaimAt: claimedMs + 24*3600*1000 });
   } catch(e) { res.status(500).json({ error: 'Server error' }); }
@@ -388,11 +402,10 @@ router.post('/rc-claim', authMiddleware, async (req, res) => {
     // Rejects if last_rc_day already equals today, preventing double-claims
     // even across server restarts or multiple Railway instances.
     const rows = await dbQuery(
-      'UPDATE users SET last_rc_day=$1 WHERE id=$2 AND (last_rc_day IS DISTINCT FROM $1) RETURNING id',
-      [today, req.user.id]
+      'UPDATE users SET last_rc_day=$1, chips = chips + $3 WHERE id=$2 AND (last_rc_day IS DISTINCT FROM $1) RETURNING id',
+      [today, req.user.id, RC_DAILY_CHIPS]
     );
     if (!rows.length) return res.status(429).json({ error: 'Already claimed today.' });
-    await updateChips(req.user.id, RC_DAILY_CHIPS, 0);
     res.json({ ok: true });
   } catch(e) { res.status(500).json({ error: 'Server error' }); }
 });

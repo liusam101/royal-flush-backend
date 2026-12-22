@@ -1,7 +1,12 @@
-const { GameEngine, bestFive, compareScore } = require('./gameEngine');
+const { GameEngine } = require('./gameEngine');
 const { roundMoney } = require('./money');
 
-const tables = {};
+const tables = Object.create(null); // no prototype: ids come from clients
+
+const TURN_MS         = 25000; // the site's own clock is 20s; this is the backstop
+const SITOUT_FOLD_MS  = Number(process.env.SITOUT_FOLD_MS) || 20000; // shortened by the tests
+const TIME_BANK_SECS  = 60;    // per seat
+const TIME_BANK_CHUNK = 30;    // added per use
 
 const DEFAULT_TABLES = [
   { id: 'midnight-velvet',   name: 'Midnight Velvet', sb: 0.25, bb: 0.5,  maxSeats: 6, currency: 'royal' },
@@ -26,37 +31,48 @@ DEFAULT_TABLES.forEach(t => {
   };
 });
 
-// ── Side pot calculation ──────────────────────────────────────────────────────
-// Returns array of {amount, eligible: [seatIndices]}
-function calcSidePots(seats) {
-  const active = seats.map((s, i) => ({ idx: i, totalBet: s.totalBet || 0, folded: s.folded }))
-    .filter(s => !s.folded && s.totalBet > 0);
-
-  if (!active.length) return [];
-
-  // Sort by total bet ascending
-  const sorted = [...active].sort((a, b) => a.totalBet - b.totalBet);
+// ── Pots ─────────────────────────────────────────────────────────────────────
+// Splits everything wagered into layers. Returns [{ amount, eligible: [seat] }].
+// Every chip lands in exactly one pot: money from folded players that exceeds
+// the biggest live bet goes to the last pot, and antes (dead money) to the first.
+function calcPots(seats, deadMoney = 0) {
+  const live   = seats.filter(s => !s.folded && s.cards?.length && s.totalBet > 0);
+  const levels = [...new Set(live.map(s => s.totalBet))].sort((a, b) => a - b);
   const pots = [];
   let prev = 0;
-
-  sorted.forEach((player, i) => {
-    const level = player.totalBet;
-    if (level <= prev) return;
-    const eligible = sorted.slice(i).map(p => p.idx); // everyone at this level or higher
-    const contributors = seats.filter((s, idx) => !s.folded && (s.totalBet || 0) >= level);
-    const potAmount = (level - prev) * contributors.length;
-    // Also add folded players' contributions at this level
-    const foldedContrib = seats.reduce((sum, s, idx) => {
-      if (!s.folded) return sum;
-      return sum + Math.min(Math.max(0, (s.totalBet||0) - prev), level - prev);
-    }, 0);
-    pots.push({ amount: potAmount + foldedContrib, eligible });
+  for (const level of levels) {
+    const amount = seats.reduce((sum, s) =>
+      sum + Math.min(s.totalBet || 0, level) - Math.min(s.totalBet || 0, prev), 0);
+    pots.push({ amount, own: level - prev, eligible: live.filter(s => s.totalBet >= level) });
     prev = level;
-  });
-
+  }
+  if (pots.length) {
+    pots[0].amount += deadMoney;
+    pots[pots.length - 1].amount += seats.reduce((sum, s) => sum + Math.max(0, (s.totalBet || 0) - prev), 0);
+  }
   return pots;
 }
 
+const inProgress = t => t.phase !== 'waiting' && t.phase !== 'starting';
+// Dealt into the next hand? Sat-out cash players are skipped; sat-out tournament
+// players are still dealt in (and blinded away).
+const canPlay = (t, s) => s.stack > 0 && !s.left && (t.isTournament || !s.sitOut);
+const canAct  = s => !s.folded && s.stack > 0 && s.cards?.length > 0;
+// Smallest chip: cents for Barrel Chips, whole chips for Gold and tournaments.
+const unitOf  = t => (t.isTournament || t.currency === 'gold' ? 1 : 0.01);
+const floorTo = (x, unit) => roundMoney(Math.floor(x / unit + 1e-6) * unit);
+const maxBetOf = t => Math.max(0, ...t.seats.map(s => s.bet || 0));
+function rakeFor(t, pot) {
+  if (t.isTournament || pot < 1) return 0;
+  const rake = Math.min(roundMoney(pot * 0.025), 3.00);
+  return t.currency === 'gold' ? Math.floor(rake) : rake;
+}
+// Chips won or lost by each player in the hand that is ending, by name.
+function netByName(t) {
+  const net = {};
+  for (const s of t.seats) if (s.dealtIn && !s.left) net[s.name] = roundMoney(s.stack - s.startStack);
+  return net;
+}
 
 const tableManager = {
 
@@ -107,7 +123,17 @@ const tableManager = {
 
   // Remove a table
   removeTable(tableId) {
+    if (tables[tableId]) clearTimeout(tables[tableId]._turnTimer);
     delete tables[tableId];
+  },
+
+  isHandInProgress(tableId) {
+    return !!tables[tableId] && inProgress(tables[tableId]);
+  },
+
+  // The number the site uses to find "my" seat. Stays the same while seated.
+  seatNumber(tableId, socketId) {
+    return tables[tableId]?.seats.find(s => s.socketId === socketId)?.seat ?? 0;
   },
 
   getTableList() {
@@ -130,7 +156,7 @@ const tableManager = {
     const t = tables[tableId];
     if (!t) return null;
     const maxBet = t.seats.length ? Math.max(0, ...t.seats.map(s => s.bet||0)) : 0;
-    const inProgress = t.phase !== 'waiting' && t.phase !== 'starting';
+    const playing = inProgress(t);
     return {
       id: t.id, name: t.name, phase: t.phase, pot: t.pot,
       sb: t.sb, bb: t.bb, ante: t.ante || 0, maxSeats: t.maxSeats,
@@ -143,20 +169,23 @@ const tableManager = {
         bet:      s.bet || 0,
         folded:   !!s.folded,
         allIn:    s.stack === 0 && !s.folded,
-        acting:   inProgress && i === t.actIdx && !s.folded,
+        acting:   playing && i === t.actIdx && !s.folded,
         isDealer: i === t.dealerIdx,
         sitOut:   !!s.sitOut,
         pendingActive: !!s.pendingActive,
         disconnected: !!s.disconnected,
+        startStack: s.startStack || 0, // chips at the start of the hand
         // toCall capped at player stack
-        toCall: (inProgress && i === t.actIdx)
+        toCall: (playing && i === t.actIdx)
           ? Math.min(s.stack, Math.max(0, maxBet - (s.bet||0)))
           : 0,
       })),
     };
   },
 
-  joinTable(tableId, socketId, playerName, buyIn) {
+  // `away` seats a tournament player who isn't connected: they are blinded out
+  // until they come back.
+  joinTable(tableId, socketId, playerName, buyIn, { away = false } = {}) {
     const t = tables[tableId];
     if (!t) return { ok: false, error: 'Table not found' };
     const existing = t.seats.find(s => s.socketId === socketId);
@@ -164,80 +193,49 @@ const tableManager = {
     if (t.seats.length >= t.maxSeats) {
       return { ok: false, error: 'Table is full', tableFull: true };
     }
-    if (buyIn < t.bb * 20) return { ok: false, error: `Min buy-in is $${t.bb * 20}` };
+    // Tournament stacks are whatever they are — short stacks must still get a seat.
+    if (!t.isTournament && !(buyIn >= t.bb * 20)) return { ok: false, error: `Min buy-in is $${t.bb * 20}` };
 
-    const seatIdx = t.seats.length;
-    const midHand = t.phase !== 'waiting' && t.phase !== 'starting';
-    t.seats.push({ socketId, name: playerName, stack: buyIn, seat: seatIdx, bet: 0, totalBet: 0, folded: false, cards: [], sitOut: midHand, pendingActive: midHand });
-
-    const willStartHand = (t.seats.length === 2 && t.phase === 'waiting');
-    if (willStartHand) {
-      setTimeout(() => {
-        if (tables[tableId]?.seats.length >= 2 && tables[tableId].phase === 'waiting') {
-          this._startHand(tableId);
-        }
-      }, 800);
-    }
-    return { ok: true, seat: seatIdx, cards: [], willStartHand };
+    let seat = 0;
+    while (t.seats.some(s => s.seat === seat)) seat++;
+    const midHand = inProgress(t);
+    t.seats.push({
+      socketId, name: playerName, stack: buyIn, seat, bet: 0, totalBet: 0, cards: [],
+      folded: midHand, // not part of the hand being played
+      sitOut: midHand || away, pendingActive: midHand && !away, disconnected: away,
+      timeBank: TIME_BANK_SECS, timeouts: 0,
+    });
+    const willStartHand = t.phase === 'waiting' && t.seats.filter(s => canPlay(t, s)).length >= 2;
+    return { ok: true, seat, cards: [], willStartHand };
   },
 
   leaveTable(tableId, socketId) {
     const t = tables[tableId];
     if (!t) return;
-
     const leaving = t.seats.find(s => s.socketId === socketId);
     if (!leaving) return { stack: 0, handResult: null };
-    if (leaving._autoFoldTimer) { clearTimeout(leaving._autoFoldTimer); leaving._autoFoldTimer = null; }
-
     const returnedStack = leaving.stack || 0;
-    const inProgress = t.phase !== 'waiting' && t.phase !== 'starting';
 
-    if (inProgress) {
-      // Keep the seat (and its totalBet) in the pot math until the hand ends.
-      // Mark folded + left; take their remaining stack off the table now.
+    if (inProgress(t)) {
+      // Keep the seat (and what it already bet) in the pot math until the hand
+      // ends. The rest of the stack leaves with the player now.
+      const wasActing = t.seats[t.actIdx] === leaving;
+      const wasLive   = !leaving.folded;
       leaving.folded = true;
       leaving.left = true;
       leaving.stack = 0;
       leaving.sitOut = true;
-      if (leaving._autoFoldTimer) { clearTimeout(leaving._autoFoldTimer); leaving._autoFoldTimer = null; }
-
-      // If only one non-folded player now remains, award the pot immediately.
-      const remaining = t.seats.filter(s => !s.folded);
-      let handResult = null;
-      if (remaining.length === 1 && t.pot > 0) {
-        let foldRake = 0;
-        if (!t.isTournament && t.pot >= 1) {
-          foldRake = Math.min(roundMoney(t.pot * 0.025), 3.00);
-          t._rakeCollected = (t._rakeCollected || 0) + foldRake;
-        }
-        remaining[0].stack += (t.pot - foldRake);
-        // Rabbit hunt: deal what the rest of the board would have been (deck state is fresh anyway on next hand).
-        const rabbitBoard = [];
-        const need = 5 - (t.board?.length || 0);
-        for (let i = 0; i < need; i++) rabbitBoard.push(t.engine.dealOne());
-        handResult = { winner: remaining[0].name, amount: t.pot - foldRake, rake: foldRake, reason: 'opponent left', rabbitBoard };
-        this._resetHand(tableId);   // _resetHand will physically drop the left seat
-      } else if (t.actIdx >= 0 && t.seats[t.actIdx] === leaving) {
-        // It was the leaver's turn — advance action to the next eligible player.
-        this._nextActor(tableId);
-        // leaving is not an "action", so check if betting is now done:
-        if (this._bettingDone(tableId)) {
-          const over = this._advancePhase(tableId);
-          if (over) { handResult = over; this._resetHand(tableId); }
-        }
-      }
-      return { stack: returnedStack, handResult };
+      if (!wasLive) return { stack: returnedStack, handResult: null };
+      if (wasActing) this._nextActor(tableId);
+      return { stack: returnedStack, handResult: this._progress(tableId, 'opponent left') };
     }
 
-    // Not in a hand — safe to remove the seat immediately.
-    t.seats = t.seats.filter(s => s.socketId !== socketId);
-    t.seats.forEach((s, i) => { s.seat = i; });
-    if (t.seats.length < 2) {
-      t.phase = 'waiting'; t.pot = 0; t.board = []; t.sidePots = [];
-      t.seats.forEach(s => { s.bet = 0; s.totalBet = 0; s.folded = false; s.cards = []; s.acted = false; });
-    }
-    if (t.actIdx    >= t.seats.length) t.actIdx    = 0;
+    // Not in a hand — remove the seat immediately.
+    const idx = t.seats.indexOf(leaving);
+    t.seats.splice(idx, 1);
+    if (idx < t.dealerIdx) t.dealerIdx--;
     if (t.dealerIdx >= t.seats.length) t.dealerIdx = 0;
+    if (t.seats.length < 2) t.phase = 'waiting';
     return { stack: returnedStack, handResult: null };
   },
 
@@ -258,7 +256,11 @@ const tableManager = {
     const t = tables[tableId];
     if (!t) return;
     const seat = t.seats.find(s => s.socketId === socketId);
-    if (seat) seat.sitOut = sitOut;
+    if (!seat) return;
+    seat.sitOut = sitOut;
+    seat.pendingActive = false;
+    if (!sitOut) seat.timeouts = 0;
+    if (inProgress(t) && t.seats[t.actIdx] === seat) this._armTurnTimer(tableId);
   },
 
   // Mark as sitting out + disconnected without removing from the table.
@@ -277,7 +279,6 @@ const tableManager = {
       seat.disconnected = true;
       if (!seat.folded && seatIdx === t.actIdx &&
           t.phase !== 'waiting' && t.phase !== 'starting') {
-        if (seat._autoFoldTimer) { clearTimeout(seat._autoFoldTimer); seat._autoFoldTimer = null; }
         const result = this.handleAction(tid, socketId, 'fold', 0);
         if (result?.handOver && result?.handResult) {
           handResults.push({ tableId: tid, handResult: result.handResult });
@@ -297,93 +298,82 @@ const tableManager = {
     seat.socketId = newSocketId;
     seat.sitOut = false;
     seat.disconnected = false;
+    if (inProgress(t) && t.seats[t.actIdx] === seat) this._armTurnTimer(tableId); // back to a full clock
     return { seat: seat.seat, cards: seat.cards || [] };
   },
 
   handleAction(tableId, socketId, action, amount) {
     const t = tables[tableId];
     if (!t) return { ok: false, error: 'Table not found' };
-    if (t.phase === 'waiting' || t.phase === 'starting') return { ok: false, error: 'No hand in progress' };
+    if (!inProgress(t)) return { ok: false, error: 'No hand in progress' };
 
     const actor = t.seats[t.actIdx];
     if (!actor || actor.socketId !== socketId) return { ok: false, error: 'Not your turn' };
 
-    const maxBet = Math.max(0, ...t.seats.map(s => s.bet||0));
-    const toCall = Math.min(actor.stack, Math.max(0, maxBet - (actor.bet||0)));
-
-    // Clear auto-fold timer if they acted
-    if (actor._autoFoldTimer) { clearTimeout(actor._autoFoldTimer); actor._autoFoldTimer = null; }
+    const maxBet = maxBetOf(t);
+    const toCall = Math.min(actor.stack, Math.max(0, maxBet - actor.bet));
+    const put = (chips) => {
+      actor.stack = roundMoney(actor.stack - chips);
+      actor.bet = roundMoney(actor.bet + chips);
+      actor.totalBet = roundMoney(actor.totalBet + chips);
+      t.pot = roundMoney(t.pot + chips);
+    };
 
     if (action === 'fold') {
       actor.folded = true;
     } else if (action === 'check') {
       if (toCall > 0) return { ok: false, error: `Must call $${toCall.toFixed(2)} or fold` };
     } else if (action === 'call') {
-      const pay = Math.min(toCall, actor.stack);
-      actor.stack -= pay;
-      actor.bet = (actor.bet||0) + pay;
-      actor.totalBet = (actor.totalBet||0) + pay;
-      t.pot += pay;
+      put(toCall);
     } else if (action === 'raise') {
-      const minRaise  = Math.max(t.bb, t.lastRaiseSize || t.bb);
-      const minTotal  = maxBet + minRaise;
-      const reqTotal  = Math.max(minTotal, Number(amount) || minTotal);
-      const total     = Math.min(reqTotal, actor.stack + (actor.bet||0));
-      // Only update lastRaiseSize for full raises — a short all-in doesn't reopen betting
-      const newRaiseSize = total - maxBet;
-      if (newRaiseSize >= minRaise) {
-        t.lastRaiseSize = newRaiseSize;
-        // Full raise reopens the action — everyone else must respond again
+      const allIn = roundMoney(actor.stack + actor.bet);
+      // Facing only a short all-in after already acting: call or fold, no re-raise.
+      if (actor.acted && allIn > maxBet)
+        return { ok: false, error: 'That all-in was too small to reopen the betting — call or fold.' };
+      const minRaise = Math.max(t.bb, t.lastRaiseSize || t.bb);
+      const minTotal = maxBet + minRaise;
+      const wanted   = floorTo(Number(amount) || 0, unitOf(t));
+      const total    = Math.min(Math.max(minTotal, wanted), allIn);
+      const raisedBy = roundMoney(total - maxBet);
+      put(roundMoney(total - actor.bet));
+      if (raisedBy >= minRaise) {
+        // A full raise reopens the action: everyone else must respond again.
+        t.lastRaiseSize = raisedBy;
         t.seats.forEach(s => { if (s !== actor) s.acted = false; });
-      } else {
-        // Short all-in: does NOT reopen action for players who already acted,
-        // but players who haven't yet acted still get their turn (their flag
-        // is already false). Do not clear flags here.
       }
-      const extra     = total - (actor.bet||0);
-      actor.stack    -= Math.max(0, extra);
-      actor.totalBet  = (actor.totalBet||0) + Math.max(0, extra);
-      actor.bet       = total;
-      t.pot          += Math.max(0, extra);
+    } else {
+      return { ok: false, error: 'Unknown action' };
     }
 
-    // TODO: a short all-in does not give players who already acted another turn.
-    // Enforcing call-or-fold-only after a short all-in is out of scope.
     actor.acted = true;
-
-    // Only one active player left → wins immediately
-    const active = t.seats.filter(s => !s.folded);
-    if (active.length === 1) {
-      // Rake on fold wins too (but only if pot is big enough)
-      let foldRake = 0;
-      if (!t.isTournament && t.pot >= 1) {
-        foldRake = Math.min(roundMoney(t.pot * 0.025), 3.00);
-        t._rakeCollected = (t._rakeCollected || 0) + foldRake;
-      }
-      active[0].stack += (t.pot - foldRake);
-      // Rabbit hunt: capture the would-be remaining board for the client's optional reveal.
-      const rabbitBoard = [];
-      const need = 5 - (t.board?.length || 0);
-      for (let i = 0; i < need; i++) rabbitBoard.push(t.engine.dealOne());
-      const handResult = { winner: active[0].name, amount: t.pot - foldRake, rake: foldRake, reason: 'others folded', rabbitBoard };
-      this._resetHand(tableId);
-      return { ok: true, handOver: true, handResult };
-    }
-
     this._nextActor(tableId);
+    const handResult = this._progress(tableId, 'others folded');
+    return handResult ? { ok: true, handOver: true, handResult } : { ok: true, handOver: false };
+  },
 
-    if (this._bettingDone(tableId)) {
-      // All-in runout — everyone remaining is all-in
-      const canAct = t.seats.filter(s => !s.folded && s.stack > 0 && s.cards?.length > 0);
-      if (canAct.length <= 1) {
-        const result = this._runItOut(tableId);
-        if (result) return { ok: true, handOver: true, handResult: result };
-      }
-      const over = this._advancePhase(tableId);
-      if (over) return { ok: true, handOver: true, handResult: over };
-    }
+  // Move the hand along after any action or departure. Returns the result if
+  // that ended the hand, otherwise null.
+  _progress(tableId, foldReason) {
+    const t = tables[tableId];
+    const live = t.seats.filter(s => !s.folded);
+    if (live.length === 1) return this._awardUncontested(tableId, live[0], foldReason);
+    if (!this._bettingDone(tableId)) return null;
+    if (t.seats.filter(canAct).length <= 1) return this._runItOut(tableId);
+    return this._advancePhase(tableId);
+  },
 
-    return { ok: true, handOver: false };
+  _awardUncontested(tableId, winner, reason) {
+    const t = tables[tableId];
+    const rake = rakeFor(t, t.pot);
+    t._rakeCollected = (t._rakeCollected || 0) + rake;
+    const amount = roundMoney(t.pot - rake);
+    winner.stack = roundMoney(winner.stack + amount);
+    // Rabbit hunt: the cards that would have come, for the client's optional reveal.
+    const rabbitBoard = [];
+    for (let i = t.board.length; i < 5; i++) rabbitBoard.push(t.engine.dealOne());
+    const handResult = { winner: winner.name, winners: [winner.name], amount, rake, reason, rabbitBoard, net: netByName(t) };
+    this._resetHand(tableId);
+    return handResult;
   },
 
   getPlayerCards(tableId) {
@@ -392,11 +382,20 @@ const tableManager = {
     return t.seats.map(s => ({ socketId: s.socketId, cards: s.cards || [] }));
   },
 
-  startNewHandAndDeal(tableId) {
+  // Deal a hand if at least two players can play. Returns whether one started.
+  startNewHand(tableId) {
     const t = tables[tableId];
-    if (!t || t.seats.length < 2) return null;
-    if (t.phase === 'starting' || t.phase === 'waiting') this._startHand(tableId);
-    return t.seats.map(s => ({ socketId: s.socketId, cards: s.cards }));
+    if (!t || inProgress(t)) return false;
+    return this._startHand(tableId);
+  },
+
+  // True when the blinds alone put everyone all-in, so nobody has a decision.
+  // The caller shows the cards, then calls runOut.
+  needsRunout(tableId) {
+    return !!tables[tableId]?.pendingRunout;
+  },
+  runOut(tableId) {
+    return this.needsRunout(tableId) ? this._runItOut(tableId) : null;
   },
 
   _runItOut(tableId) {
@@ -409,83 +408,51 @@ const tableManager = {
 
   _doShowdown(tableId) {
     const t = tables[tableId];
-    // Use side pot logic
-    const active = t.seats.filter(s => !s.folded && s.cards && s.cards.length >= 2);
+    const live = t.seats.filter(s => !s.folded && s.cards?.length >= 2);
+    const pots = calcPots(t.seats, t.deadMoney);
+    const unit = unitOf(t);
 
-    if (active.length === 0) {
-      this._resetHand(tableId);
-      return null;
-    }
+    // Rake: 2.5% capped at $3, taken only when there is a single pot.
+    const rake = pots.length === 1 ? rakeFor(t, pots[0].amount) : 0;
+    t._rakeCollected = (t._rakeCollected || 0) + rake;
 
-    if (active.length === 1) {
-      active[0].stack += t.pot;
-      const handResult = { winner: active[0].name, amount: t.pot, reason: 'last player' };
-      this._resetHand(tableId);
-      return handResult;
-    }
-
-    // Calculate side pots
-    const sidePots = calcSidePots(t.seats);
-    let totalPot = t.pot;
-    const allResults = [];
-
-    if (sidePots.length <= 1) {
-      // Simple case — single pot (handles ties with equal split)
-      const result = t.engine.showdown(active, t.board);
-      // ── Rake: 2.5% of pot, capped at $3 (exempt: tournaments, pots < $1)
-      let rake = 0;
-      if (!t.isTournament && totalPot >= 1) {
-        rake = Math.min(roundMoney(totalPot * 0.025), 3.00);
-        t._rakeCollected = (t._rakeCollected || 0) + rake;
+    const won = new Map(); // seat → chips won (not counting its own uncalled bet)
+    const sidePots = [];
+    pots.forEach((pot) => {
+      if (pot.eligible.length === 1) {
+        // Nobody left to contest it: hand it back. It only counts as a win if
+        // it holds chips from players who folded.
+        const [s] = pot.eligible;
+        s.stack = roundMoney(s.stack + pot.amount);
+        if (pot.amount > pot.own) won.set(s, (won.get(s) || 0) + pot.amount);
+        return;
       }
-      const net = totalPot - rake;
-      const winSeats = (result.winners || [result.winner])
-        .map(n => active.find(s => s.name === n)).filter(Boolean);
-      const share = Math.floor(net / winSeats.length * 100) / 100;
-      winSeats.forEach(w => w.stack += share);
-      // Rounding remainder (pennies) goes to the first winner
-      const remainder = roundMoney(net - share * winSeats.length);
-      if (remainder > 0 && winSeats[0]) winSeats[0].stack += remainder;
-      const showCards = active.map(s => ({ name: s.name, cards: s.cards }));
-      const handResult = { winner: result.winner, winners: result.winners, hand: result.hand, amount: net, rake, board: t.board, showCards, strengths: result.strengths };
-      this._resetHand(tableId);
-      return handResult;
-    }
+      const result  = t.engine.showdown(pot.eligible, t.board);
+      const winners = pot.eligible.filter(s => result.winners.includes(s.name));
+      const net     = roundMoney(pot.amount - rake);
+      const share   = floorTo(net / winners.length, unit);
+      winners.forEach((w, k) => {
+        // Odd chips go to the first winner.
+        const chips = k === 0 ? roundMoney(net - share * (winners.length - 1)) : share;
+        w.stack = roundMoney(w.stack + chips);
+        won.set(w, (won.get(w) || 0) + chips);
+      });
+      sidePots.push({ winner: result.winner, winners: result.winners, hand: result.hand, amount: net });
+    });
 
-    // Multiple side pots. Each pot's showdown() only covers its eligible
-    // subset, so no single per-pot call reports every active player's hand.
-    // Run one extra showdown() up front purely to harvest strengths for the
-    // whole active set — cheap, and showdown() is pure so it's safe.
-    const overallStrengths = t.engine.showdown(active, t.board).strengths;
-
-    let lastWinner = null, lastHand = null, lastAmount = 0;
-    for (const sp of sidePots) {
-      const eligible = sp.eligible.map(i => t.seats[i]).filter(s => !s.folded && s.cards && s.cards.length >= 2);
-      if (!eligible.length) continue;
-      const result = t.engine.showdown(eligible, t.board);
-      const winSeats = (result.winners || [result.winner])
-        .map(n => eligible.find(s => s.name === n)).filter(Boolean);
-      const share = Math.floor(sp.amount / winSeats.length * 100) / 100;
-      winSeats.forEach(w => w.stack += share);
-      const remainder = roundMoney(sp.amount - share * winSeats.length);
-      if (remainder > 0 && winSeats[0]) winSeats[0].stack += remainder;
-      lastWinner = result.winner;
-      lastHand   = result.hand;
-      lastAmount += sp.amount;
-      allResults.push({ winner: result.winner, winners: result.winners, hand: result.hand, amount: sp.amount });
-    }
-
-    // Main result = whoever won the most (last side pot winner for display)
-    const showCards2 = t.seats.filter(s => !s.folded && s.cards?.length).map(s => ({ name: s.name, cards: s.cards }));
+    const { strengths } = t.engine.showdown(live, t.board);
+    const ranked = [...won.entries()].sort((a, b) => b[1] - a[1]);
+    const top = ranked[0][0];
     const handResult = {
-      winner: lastWinner,
-      hand: lastHand,
-      amount: lastAmount,
-      sidePots: allResults,
-      board: t.board,
-      showCards: showCards2,
-      strengths: overallStrengths,
+      winner: top.name,
+      winners: ranked.map(([s]) => s.name),
+      hand: strengths.find(x => x.name === top.name)?.handName,
+      amount: roundMoney(ranked.reduce((sum, [, chips]) => sum + chips, 0)),
+      rake, reason: 'showdown', board: t.board,
+      showCards: live.map(s => ({ name: s.name, cards: s.cards })),
+      strengths, net: netByName(t),
     };
+    if (sidePots.length > 1) handResult.sidePots = sidePots;
     this._resetHand(tableId);
     return handResult;
   },
@@ -498,79 +465,92 @@ const tableManager = {
       if (t.pendingBlinds.ante != null) t.ante = t.pendingBlinds.ante;
       t.pendingBlinds = null;
     }
-    t.engine.newDeck();
-    t.board = []; t.pot = 0; t.sidePots = []; t.phase = 'preflop';
-    t.lastRaiseSize = t.bb;
-    t.seats.forEach(s => { s.folded = false; s.bet = 0; s.totalBet = 0; s.cards = t.engine.dealTwo(); });
-
     const n = t.seats.length;
-    let sbIdx, bbIdx;
-    if (n === 2) {
-      sbIdx = t.dealerIdx % n;
-      bbIdx = (t.dealerIdx + 1) % n;
-      t.bbIdx = bbIdx;
-      const sb = Math.min(t.sb, t.seats[sbIdx].stack);
-      const bb = Math.min(t.bb, t.seats[bbIdx].stack);
-      t.seats[sbIdx].stack -= sb; t.seats[sbIdx].bet = sb; t.seats[sbIdx].totalBet = sb; t.pot += sb;
-      t.seats[bbIdx].stack -= bb; t.seats[bbIdx].bet = bb; t.seats[bbIdx].totalBet = bb; t.pot += bb;
-      t.actIdx = sbIdx;
-    } else {
-      sbIdx = (t.dealerIdx + 1) % n;
-      bbIdx = (t.dealerIdx + 2) % n;
-      t.bbIdx = bbIdx;
-      const sb = Math.min(t.sb, t.seats[sbIdx].stack);
-      const bb = Math.min(t.bb, t.seats[bbIdx].stack);
-      t.seats[sbIdx].stack -= sb; t.seats[sbIdx].bet = sb; t.seats[sbIdx].totalBet = sb; t.pot += sb;
-      t.seats[bbIdx].stack -= bb; t.seats[bbIdx].bet = bb; t.seats[bbIdx].totalBet = bb; t.pot += bb;
-      t.actIdx = (bbIdx + 1) % n;
+    const playing = t.seats.filter(s => canPlay(t, s));
+    if (playing.length < 2) { t.phase = 'waiting'; return false; }
+    const next = (i) => { do { i = (i + 1) % n; } while (!canPlay(t, t.seats[i])); return i; };
+    if (!canPlay(t, t.seats[t.dealerIdx])) t.dealerIdx = next(t.dealerIdx);
+
+    t.engine.newDeck();
+    t.board = []; t.pot = 0; t.deadMoney = 0; t.phase = 'preflop'; t.pendingRunout = false;
+    t.lastRaiseSize = t.bb;
+    t.seats.forEach(s => {
+      s.dealtIn = canPlay(t, s);
+      s.folded = !s.dealtIn;
+      s.cards = s.dealtIn ? t.engine.dealTwo() : [];
+      s.startStack = s.stack;
+      s.bet = 0; s.totalBet = 0; s.acted = false;
+    });
+
+    const post = (i, blind) => {
+      const s = t.seats[i], chips = Math.min(blind, s.stack);
+      s.stack = roundMoney(s.stack - chips); s.bet = chips; s.totalBet = chips;
+      t.pot = roundMoney(t.pot + chips);
+    };
+    // Heads-up, the dealer posts the small blind and acts first.
+    const sbIdx = playing.length === 2 ? t.dealerIdx : next(t.dealerIdx);
+    const bbIdx = next(sbIdx);
+    t.bbIdx = bbIdx;
+    post(sbIdx, t.sb);
+    post(bbIdx, t.bb);
+    // Big-blind ante: dead money in the main pot, not part of the player's bet.
+    if (t.ante > 0) {
+      const s = t.seats[bbIdx], chips = Math.min(t.ante, s.stack);
+      s.stack -= chips; t.pot += chips; t.deadMoney = chips;
     }
-    // Big-blind ante: only BB posts the ante on top of the big blind. Goes directly to the pot,
-    // does NOT count toward the BB's bet-to-call amount (so preflop action still resolves normally).
-    if (t.ante && t.ante > 0) {
-      const bbSeat = t.seats[bbIdx];
-      const anteAmt = Math.min(t.ante, bbSeat.stack);
-      bbSeat.stack -= anteAmt;
-      bbSeat.totalBet += anteAmt;
-      t.pot += anteAmt;
-    }
-    // Posting a blind is not acting — reset after blinds so BB retains their option
-    t.seats.forEach(s => s.acted = false);
-    console.log(`    [${tableId}] Hand — ${t.seats.map(s=>s.name).join(' vs ')} | pot=$${t.pot}${t.ante?' (ante '+t.ante+')':''}`);
-    this._armAutoFold(tableId);
+    console.log(`    [${tableId}] Hand — ${playing.map(s=>s.name).join(' vs ')} | pot=$${t.pot}${t.ante?' (ante '+t.ante+')':''}`);
+
+    t.actIdx = bbIdx;
+    if (this._bettingDone(tableId)) { t.actIdx = -1; t.pendingRunout = true; }
+    else this._nextActor(tableId);
+    return true;
   },
 
   _nextActor(tableId) {
     const t = tables[tableId];
-    let next = (t.actIdx + 1) % t.seats.length;
-    let loops = 0;
-    while ((t.seats[next].folded || t.seats[next].stack === 0 || !(t.seats[next].cards?.length)) && loops < t.seats.length) {
-      next = (next + 1) % t.seats.length;
-      loops++;
-    }
+    const n = t.seats.length;
+    let next = (t.actIdx + 1) % n;
+    for (let i = 0; i < n && !canAct(t.seats[next]); i++) next = (next + 1) % n;
     t.actIdx = next;
-    this._armAutoFold(tableId);
+    this._armTurnTimer(tableId);
   },
 
-  // Must run whenever the turn moves, including the first turn of a hand or
-  // street — otherwise a sat-out player who is first to act freezes the table.
-  _armAutoFold(tableId) {
+  // Nobody can hold up a table: whoever's turn it is gets folded (or checked)
+  // when their time runs out. Must run every time the turn moves.
+  _armTurnTimer(tableId, ms = null) {
     const t = tables[tableId];
-    // Auto-fold sit-out players. Standard = 20s; during bubble hand-for-hand the
-    // tournament layer sets t._fastAutoFoldMs = 5000 so the bubble breaks faster.
+    clearTimeout(t._turnTimer);
     const actor = t.seats[t.actIdx];
-    if (actor && actor.sitOut && !actor.folded) {
-      if (!actor._autoFoldTimer) {
-        const delay = (t._fastAutoFoldMs && t._fastAutoFoldMs > 0) ? t._fastAutoFoldMs : 20000;
-        actor._autoFoldTimer = setTimeout(() => {
-          actor._autoFoldTimer = null;
-          if (actor.sitOut && !actor.folded && t.seats[t.actIdx] === actor) {
-            const result = this.handleAction(tableId, actor.socketId, 'fold', 0);
-            if (t._onAutoFold) t._onAutoFold(tableId, result);
-          }
-        }, delay);
-      }
-    }
+    if (!actor || !canAct(actor) || String(actor.socketId).startsWith('bot_')) return;
+    const delay = ms ?? (actor.sitOut ? (t._fastAutoFoldMs || SITOUT_FOLD_MS) : (t._turnMs || TURN_MS));
+    t._turnEndsAt = Date.now() + delay;
+    t._turnTimer = setTimeout(() => {
+      if (tables[tableId] !== t || !inProgress(t) || t.seats[t.actIdx] !== actor) return;
+      const free = maxBetOf(t) <= actor.bet;
+      // Two missed turns in a row at a cash table: sit them out.
+      if (!actor.sitOut && ++actor.timeouts >= 2 && !t.isTournament) actor.sitOut = true;
+      const result = this.handleAction(tableId, actor.socketId, free && !actor.sitOut ? 'check' : 'fold', 0);
+      if (t._onAutoFold) t._onAutoFold(tableId, result);
+    }, delay);
   },
+
+  // Extra thinking time. Returns null if it isn't their turn or the bank is empty.
+  grantTimeBank(tableId, socketId) {
+    const t = tables[tableId];
+    const actor = t && inProgress(t) ? t.seats[t.actIdx] : null;
+    if (!actor || actor.socketId !== socketId || !(actor.timeBank > 0)) return null;
+    const added = Math.min(TIME_BANK_CHUNK, actor.timeBank);
+    actor.timeBank -= added;
+    this._armTurnTimer(tableId, Math.max(0, t._turnEndsAt - Date.now()) + added * 1000);
+    return { added, remaining: actor.timeBank };
+  },
+
+  // The player did something themselves, so they are not away.
+  noteActive(tableId, socketId) {
+    const seat = tables[tableId]?.seats.find(s => s.socketId === socketId);
+    if (seat) seat.timeouts = 0;
+  },
+  setTurnMs(tableId, ms) { if (tables[tableId]) tables[tableId]._turnMs = ms; },
 
   // Server layer calls this to switch a tournament table's auto-fold delay (e.g. bubble mode).
   setAutoFoldDelay(tableId, ms) {
@@ -581,26 +561,17 @@ const tableManager = {
 
   _bettingDone(tableId) {
     const t = tables[tableId];
-    const canAct = t.seats.filter(s => !s.folded && s.stack > 0 && (s.cards?.length > 0));
-    if (!canAct.length) return true;
-    const maxBet = Math.max(0, ...t.seats.map(s => s.bet||0));
-    // Everyone still able to act must have matched the bet AND acted since the last raise
-    if (!canAct.every(s => (s.bet||0) === maxBet)) return false;
-    if (!canAct.every(s => s.acted)) return false;
-    return true;
+    const able = t.seats.filter(canAct);
+    const maxBet = maxBetOf(t);
+    if (able.some(s => s.bet !== maxBet)) return false;
+    // One player with chips left and nothing to call has nobody to bet against.
+    return able.length <= 1 || able.every(s => s.acted);
   },
 
   _advancePhase(tableId) {
     const t = tables[tableId];
     t.seats.forEach(s => { s.bet = 0; s.acted = false; });
     t.lastRaiseSize = t.bb;
-
-    let first = (t.dealerIdx + 1) % t.seats.length;
-    let loops = 0;
-    while ((t.seats[first].folded || t.seats[first].stack === 0) && loops < t.seats.length) {
-      first = (first + 1) % t.seats.length; loops++;
-    }
-    t.actIdx = first;
 
     if      (t.phase === 'preflop') { t.board = t.engine.dealFlop();    t.phase = 'flop'; }
     else if (t.phase === 'flop')    { t.board.push(t.engine.dealOne()); t.phase = 'turn'; }
@@ -610,29 +581,32 @@ const tableManager = {
       return this._doShowdown(tableId);
     }
 
+    t.actIdx = t.dealerIdx; // first to act is the next live seat after the dealer
+    this._nextActor(tableId);
     console.log(`    [${tableId}] → ${t.phase} | board: ${t.board.map(c=>c.r+c.s).join(' ')} | actor: ${t.seats[t.actIdx]?.name}`);
-    this._armAutoFold(tableId);
     return null;
   },
 
   _resetHand(tableId) {
     const t = tables[tableId];
-    if (t.seats.some(s => s.left)) {
-      t.seats = t.seats.filter(s => !s.left);
-      t.seats.forEach((s, i) => { s.seat = i; });
-      if (t.dealerIdx >= t.seats.length) t.dealerIdx = 0;
-      if (t.actIdx    >= t.seats.length) t.actIdx    = 0;
+    clearTimeout(t._turnTimer);
+    // Pass the button to the next seat that is still here, then drop leavers.
+    const n = t.seats.length;
+    let dealer = null;
+    for (let i = 1; i <= n && !dealer; i++) {
+      const s = t.seats[(t.dealerIdx + i) % n];
+      if (!s.left) dealer = s;
     }
-    t.pot = 0; t.board = []; t.sidePots = []; t.phase = 'starting'; t.actIdx = 0;
-    t.lastRaiseSize = 0;
+    t.seats = t.seats.filter(s => !s.left);
+    t.dealerIdx = Math.max(0, t.seats.indexOf(dealer));
+    t.pot = 0; t.deadMoney = 0; t.board = []; t.sidePots = []; t.actIdx = 0;
+    t.lastRaiseSize = 0; t.pendingRunout = false;
     t.seats.forEach(s => {
-      s.bet = 0; s.totalBet = 0; s.folded = false; s.cards = []; s.acted = false;
-      if (s._autoFoldTimer) { clearTimeout(s._autoFoldTimer); s._autoFoldTimer = null; }
+      s.bet = 0; s.totalBet = 0; s.folded = false; s.cards = []; s.acted = false; s.dealtIn = false;
       if (s.pendingActive) { s.sitOut = false; s.pendingActive = false; }
     });
-    if (t.seats.length < 2) t.phase = 'waiting';
-    else t.dealerIdx = (t.dealerIdx + 1) % t.seats.length;
+    t.phase = t.seats.length < 2 ? 'waiting' : 'starting';
   },
 };
 
-module.exports = { tableManager };
+module.exports = { tableManager, calcPots };

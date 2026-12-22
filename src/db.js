@@ -94,6 +94,28 @@ async function initDB() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS mtt_total_bought NUMERIC(12,2) NOT NULL DEFAULT 0;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS mtt_wins         INT NOT NULL DEFAULT 0;      -- 1st place finishes
 
+      -- Bumped on password reset so older logins stop working.
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INT NOT NULL DEFAULT 0;
+
+      -- Friends, avatars and play sessions, one row per user.
+      CREATE TABLE IF NOT EXISTS social_data (
+        user_id  TEXT PRIMARY KEY,
+        friends  JSONB NOT NULL DEFAULT '[]',
+        sessions JSONB NOT NULL DEFAULT '[]',
+        avatar   TEXT
+      );
+
+      -- Every hand played, with cards. Needed to settle disputes.
+      CREATE TABLE IF NOT EXISTS hands (
+        hand_id  TEXT PRIMARY KEY,
+        table_id TEXT NOT NULL,
+        ts       BIGINT NOT NULL,
+        players  TEXT[] NOT NULL,
+        record   JSONB NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_hands_ts      ON hands(ts);
+      CREATE INDEX IF NOT EXISTS idx_hands_players ON hands USING GIN (players);
+
       CREATE TABLE IF NOT EXISTS sessions (
         token      TEXT PRIMARY KEY,
         user_id    TEXT NOT NULL REFERENCES users(id),

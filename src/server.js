@@ -91,7 +91,7 @@ app.use('/api/payment/webhook', express.raw({ type: 'application/json' }));
 app.use(express.json());
 
 // Inject io into admin routes
-app.use((req,_,next)=>{ req.io=io; req.ejectSocket=_ejectSocket; next(); });
+app.use((req,_,next)=>{ req.io=io; req.ejectSocket=_ejectSocket; req.tourn=_tournAdmin; next(); });
 app.use('/admin', adminRouter);
 app.use('/api/auth', authRouter);
 app.use('/api/payment', paymentRouter);
@@ -313,7 +313,7 @@ app.get('/api/players/:username', async (req, res) => {
       ok: true,
       player: {
         username: u.username,
-        memberSince: u.created_at,
+        memberSince: Number(u.created_at),
         cash: {
           handsPlayed: parseInt(u.hands_played || 0),
           handsWon:    parseInt(u.hands_won || 0),
@@ -352,15 +352,54 @@ app.get('/api/players/:username', async (req, res) => {
 function dealCardsToAll(tableId) {
   const cards = tableManager.getPlayerCards(tableId);
   cards.forEach(({ socketId, cards }) => {
-    if (cards && cards.length) io.to(socketId).emit('dealCards', { cards });
+    if (cards && cards.length) io.to(socketId).emit('dealCards', { cards, tableId });
   });
 }
+
+// Pause between hands, so players can see the result. Shortened by the tests.
+const HAND_GAP_MS = Number(process.env.HAND_GAP_MS) || 3500;
 
 const _tournIdOf = (tableId) => tableId.split('_table')[0];
 
 // Tell a player their authoritative balance.
 async function _emitBalance(sock, currency) {
   sock.emit('chipsReturned', { balance: await wallet.balance(sock.userId, currency), currency });
+}
+
+// Everything that follows the end of a cash hand: tell the table, record it,
+// settle the chips, then deal the next one.
+async function _finishCashHand(tableId, hr) {
+  io.to(tableId).emit('tableState', tableManager.getTableState(tableId));
+  io.to(tableId).emit('handResult', hr);
+  const record = handHistory.endHand(tableId, hr);
+  if (record) antiCheat.onHandComplete(tableId, record);
+
+  // Who lost how much to the winner. Gold is free play, so it isn't watched.
+  if (tableManager.getTableCurrency(tableId) === 'royal') {
+    const users = {};
+    for (const s of tableManager.getTableState(tableId)?.seats || [])
+      users[s.name] = { socketId: s.socketId, userId: io.sockets.sockets.get(s.socketId)?.userId };
+    for (const [name, net] of Object.entries(hr.net || {})) {
+      if (net >= 0 || name === hr.winner) continue;
+      antiCheat.onHandResult(tableId, {
+        winner: hr.winner, loser: name,
+        winnerSocket: users[hr.winner]?.socketId, loserSocket: users[name]?.socketId,
+        winnerUserId: users[hr.winner]?.userId, loserUserId: users[name]?.userId,
+        amount: -net, isShowdown: hr.reason === 'showdown',
+      });
+    }
+  }
+  try { await settleHandChips(tableId, hr); }
+  catch(e) { console.error(`[Settle] failed for ${tableId}:`, e.message); }
+  setTimeout(() => tryStartNewHand(tableId), HAND_GAP_MS);
+}
+
+// Follow-up to any accepted action, at any table.
+async function _afterAction(tableId, result) {
+  if (!result?.ok) return;
+  if (tableManager.isTournamentTable(tableId)) return _afterTournAction(tableId, result);
+  if (result.handOver) return _finishCashHand(tableId, result.handResult);
+  io.to(tableId).emit('tableState', tableManager.getTableState(tableId));
 }
 
 // Free a cash seat and settle its chips. Shared by leaving, kicks and the
@@ -370,19 +409,13 @@ async function _removeCashSeat(userId, socketId, tableId) {
   const { stack = 0, handResult = null } = tableManager.leaveTable(tableId, socketId) || {};
   io.to(tableId).emit('tableState', tableManager.getTableState(tableId));
   io.emit('tableListUpdated');
+  const settled = wallet.settle(tableId, [{ userId, stack, final: true }]);
+  if (handResult) await _finishCashHand(tableId, handResult);
   try {
-    const delta = (await wallet.settle(tableId, [{ userId, stack, final: true }])).get(userId) || 0;
+    const delta = (await settled).get(userId) || 0;
     if (delta < 0 && currency === 'royal') rg.recordLoss(userId, Math.abs(delta)).catch(() => {});
   } catch (e) { console.error(`[Settle] leaving ${tableId} failed for ${userId}:`, e.message); }
-
-  if (handResult) {
-    io.to(tableId).emit('handResult', handResult);
-    const _rec = handHistory.endHand(tableId, handResult);
-    if (_rec) antiCheat.onHandComplete(tableId, _rec);
-    try { await settleHandChips(tableId, handResult, 'fold'); }
-    catch(e) { console.error(`[Settle] failed for ${tableId}:`, e.message); }
-  }
-  setTimeout(() => tryStartNewHand(tableId), 3500);
+  if (!wallet.hasStake(userId, 'royal')) rg.endSession(userId).catch(() => {});
 }
 
 // Leaving a tournament table never pays out chips: tournament stacks are not
@@ -393,8 +426,7 @@ function _sitOutOfTournament(socketId, tableId) {
   const state = tableManager.getTableState(tableId);
   const seat  = state?.seats.find(s => s.socketId === socketId);
   if (seat?.acting) {
-    const result = tableManager.handleAction(tableId, socketId, 'fold', 0);
-    _afterTournAction(tableId, result);
+    _afterTournAction(tableId, tableManager.handleAction(tableId, socketId, 'fold', 0));
   }
   io.to(tableId).emit('tableState', tableManager.getTableState(tableId));
 }
@@ -407,6 +439,7 @@ function _afterTournAction(tableId, result) {
     return _processTournHandOver(tableId, tournId, result)
       .catch(e => console.error(`[Tourn] ${tableId}:`, e.message));
   }
+  io.to(tableId).emit('tableState', tableManager.getTableState(tableId));
   _playBotIfActive(tableId, tournId);
 }
 
@@ -423,7 +456,6 @@ async function _performLeave(sock, tableId) {
   } else {
     const currency = tableManager.getTableCurrency(tableId);
     await _removeCashSeat(sock.userId, sock.id, tableId);
-    rg.endSession(sock.userId).catch(() => {});
     await _emitBalance(sock, currency).catch(() => {});
   }
   sock.emit('leaveConfirmed', { tableId });
@@ -481,33 +513,46 @@ function tryStartNewHand(tableId) {
   }
 
   const state = tableManager.getTableState(tableId);
-  if (!state || state.seats.length < 2) return;
-  if (state.phase !== 'waiting' && state.phase !== 'starting') return;
-  // Tournament rules: don't start new hands during a scheduled break or bubble sync.
-  if (tableId.includes('_table')) {
-    const tournId = tableId.split('_table')[0];
-    if (tournamentEngine.isOnBreak?.(tournId)) return;
-    if (tournamentEngine.isBubbleWaiting?.(tournId, tableId)) return;
+  if (!state || tableManager.isHandInProgress(tableId)) return;
+
+  if (tableManager.isTournamentTable(tableId)) {
+    // No new hands while paused, on a break, or waiting on the bubble.
+    const tournId = _tournIdOf(tableId);
+    if (tournamentEngine.get(tournId)?.status !== 'running') return;
+    if (tournamentEngine.isOnBreak(tournId) || tournamentEngine.isBubbleWaiting(tournId, tableId)) return;
+  } else {
+    // Out of chips: free the seat. They can buy in again from the lobby.
+    for (const seat of state.seats.filter(s => s.stack <= 0)) {
+      const sock = io.sockets.sockets.get(seat.socketId);
+      if (!sock) continue; // disconnected: the grace timer frees it
+      sock.emit('error', { message: 'You are out of chips at this table. Buy in again to keep playing.' });
+      _performLeave(sock, tableId).catch(e => console.error('[Bust]', e.message));
+    }
   }
-  tableManager.startNewHandAndDeal(tableId);
+
+  const started = tableManager.startNewHand(tableId);
   const newState = tableManager.getTableState(tableId);
   io.to(tableId).emit('tableState', newState);
+  if (!started) return;
   dealCardsToAll(tableId);
-  handHistory.startHand(tableId, newState.seats||[], { sb: newState.sb, bb: newState.bb });
+  handHistory.startHand(tableId, newState.seats, { sb: newState.sb, bb: newState.bb }, tableManager.getPlayerCards(tableId));
   _preflopActors.delete(tableId); // reset first-action tracking for the new hand
-  // If any seat is a bot, run the bot loop (harmless for cash tables — bots aren't seated there)
-  if (newState.seats?.some(s => s.socketId?.startsWith('bot_'))) {
-    const tournId = tableId.split('_table')[0];
-    _playBotIfActive(tableId, tournId);
+  if (tableManager.needsRunout(tableId)) {
+    // The blinds put everyone all-in: show the cards briefly, then run it out.
+    setTimeout(() => {
+      const handResult = tableManager.runOut(tableId);
+      if (handResult) _afterAction(tableId, { ok: true, handOver: true, handResult });
+    }, 1500);
+    return;
   }
+  _playBotIfActive(tableId, _tournIdOf(tableId)); // does nothing unless it's a bot's turn
 }
 
 // Cash-table crash safety depends on the DB only ever being written via settlement deltas.
 // Never debit cash-table buy-ins from the DB at join time (see wallet.js).
 // Settles all authenticated players' chip deltas for one finished hand ATOMICALLY,
 // then applies side effects only after the DB commit succeeds.
-// statsMode: 'showdown' (playerAction), 'fold' (hand-ending leave / disconnect / autofold)
-async function settleHandChips(tableId, hr, statsMode) {
+async function settleHandChips(tableId, hr) {
   if (tableManager.isTournamentTable(tableId)) return; // tournament stacks are not money
   const finalState = tableManager.getTableState(tableId);
   if (!finalState?.seats) return;
@@ -520,21 +565,26 @@ async function settleHandChips(tableId, hr, statsMode) {
   }
   const deltas = await wallet.settle(tableId, entries.map(e => ({ userId: e.userId, stack: e.seat.stack })));
 
-  const isShowdown = statsMode === 'showdown' && hr?.reason === 'showdown';
+  const isShowdown = hr?.reason === 'showdown';
+  const inHand = hr?.net || {};
   for (const e of entries) {
-    if (!deltas.has(e.userId)) continue;
+    if (!deltas.has(e.userId) || !(e.seat.name in inHand)) continue; // wasn't dealt in
     const delta = deltas.get(e.userId);
-    const isWinner = e.seat.name === hr?.winner;
+    const isWinner = !!hr?.winners?.includes(e.seat.name); // split pots have several
+    const sawShowdown = isShowdown && hr.showCards.some(s => s.name === e.seat.name);
     // RG loss tracking only counts real-money (royal) losses.
-    if (!isWinner && delta < 0 && currency === 'royal')
+    if (delta < 0 && currency === 'royal')
       rg.recordLoss(e.userId, Math.abs(delta)).catch(() => {});
     updateStats(e.userId, {
       handPlayed: 1,
       won: isWinner ? 1 : 0,
-      amountWon: isWinner ? (hr?.amount || 0) : 0,
-      amountLost: (!isWinner && delta < 0) ? Math.abs(delta) : 0,
-      showdownWin: isShowdown && isWinner ? 1 : 0,
-      showdownPlayed: isShowdown ? 1 : 0,
+      // Net results, and real play only, so profit figures mean something.
+      amountWon:  currency === 'royal' ? Math.max(0, delta) : 0,
+      amountLost: currency === 'royal' ? Math.max(0, -delta) : 0,
+      showdownWin: sawShowdown && isWinner ? 1 : 0,
+      showdownPlayed: sawShowdown ? 1 : 0,
+    }).then(() => checkAchievementsForUser(e.userId)).then(newly => {
+      if (newly.length) io.to(e.seat.socketId).emit('achievementsUnlocked', { achievements: newly });
     }).catch(() => {});
   }
 }
@@ -542,7 +592,7 @@ async function settleHandChips(tableId, hr, statsMode) {
 // Quick equity heuristic — replace with proper Monte Carlo later.
 function _quickEquity(hole, board, nOpps) {
   if (!hole || hole.length < 2) return 0;
-  const _rank = (r) => ({ J:11, Q:12, K:13, A:14 }[r] || parseInt(r) || 0);
+  const _rank = (r) => ({ T:10, J:11, Q:12, K:13, A:14 }[r] || parseInt(r) || 0);
   const r1 = _rank(hole[0].r), r2 = _rank(hole[1].r);
   const pair      = r1 === r2;
   const suited    = hole[0].s === hole[1].s;
@@ -590,20 +640,28 @@ function _markPreflopActed(tableId, socketId, phase) {
   return isFirst;
 }
 
-// Session name cache for interaction sig alerts (must be declared before main connection handler)
-const sessions = {};
-io.on('connection', s => {
-  s.on('joinTable', ({playerName}) => { sessions[s.id] = {name:playerName}; });
-  s.on('disconnect', () => { delete sessions[s.id]; });
-});
-
 // ── Socket events ─────────────────────────────────────────────────
-io.on('connection', async (socket) => {
+io.on('connection', (socket) => {
   console.log(`[+] ${socket.id}`);
+
+  // Every handler goes through here. Messages come from strangers: whatever is in
+  // them, the worst that can happen is an error reply — never a crash. Handlers
+  // are attached straight away but wait for sign-in to finish, so nothing sent
+  // right after connecting is lost.
+  let ready = Promise.resolve();
+  const on = (event, fn) => socket.on(event, async (data) => {
+    try {
+      await ready;
+      await fn(data && typeof data === 'object' ? data : {});
+    } catch (e) {
+      console.error(`[Socket] ${event}:`, e.message);
+      socket.emit('error', { message: 'Something went wrong. Please try again.' });
+    }
+  });
 
   // Verify JWT token on socket connect — use async version so we get real DB chips balance
   const token = socket.handshake.auth?.token;
-  if (token) {
+  if (token) ready = (async () => {
     try {
       const user = await verifyTokenAsync(token);
       if (user) {
@@ -612,6 +670,12 @@ io.on('connection', async (socket) => {
         console.log(`    Auth: ${user.username} (${user.id}) chips=$${user.chips} gold=${user.goldChips}`);
 
         // Tournament reconnect: if this user has any live tournament seats, restore them.
+        for (const t of tournamentEngine.getAll()) {
+          const entry = t.registeredPlayers.find(p => p.userId === user.id && !p.eliminated);
+          if (!entry || (t.status !== 'registering' && t.status !== 'scheduled')) continue;
+          entry.socketId = socket.id;
+          socket.join('tourn_' + t.id);
+        }
         const liveSeats = tournamentEngine.findLiveSeatsForUser(user.id);
         for (const { tournId, player } of liveSeats) {
           const oldSocketId = player.socketId;
@@ -630,7 +694,7 @@ io.on('connection', async (socket) => {
           socket.join('tourn_' + tournId);
           socket.join(tableId);
           const state = tableManager.getTableState(tableId);
-          const seatIdx = state?.seats?.findIndex(s => s.socketId === socket.id) ?? player.seatIdx ?? 0;
+          const seatIdx = tableManager.seatNumber(tableId, socket.id);
           const tourn = tournamentEngine.get(tournId);
           const blindLevel = tourn?.blindLevel || 0;
           socket.emit('tournReconnected', {
@@ -645,7 +709,7 @@ io.on('connection', async (socket) => {
         }
       }
     } catch(e) { /* invalid token — socket stays unauthenticated */ }
-  }
+  })();
 
   // Deliver any previously pushed assets to this newly connecting client
   Object.values(_pushedAssets).forEach(asset => {
@@ -659,7 +723,7 @@ io.on('connection', async (socket) => {
   });
 
   // ── Cash game ──────────────────────────────────────────────────
-  socket.on('joinTable', async (data) => {
+  on('joinTable', async (data) => {
     if (!socket.userId) return socket.emit('error', { message: 'Please sign in to play.' });
     // One wallet operation at a time per player, however many tabs they have open.
     try { await wallet.withUserLock([socket.userId], () => _joinCashTable(data || {})); }
@@ -695,7 +759,8 @@ io.on('connection', async (socket) => {
           console.log(`    ${playerName} reconnected → ${tableId} seat${reconnected.seat}`);
           socket.emit('joinedTable', { tableId, seat: reconnected.seat });
           io.to(tableId).emit('tableState', tableManager.getTableState(tableId));
-          if (reconnected.cards?.length) socket.emit('dealCards', { cards: reconnected.cards });
+          if (reconnected.cards?.length) socket.emit('dealCards', { cards: reconnected.cards, tableId });
+          setTimeout(() => tryStartNewHand(tableId), 500);
           return;
         }
       }
@@ -725,7 +790,7 @@ io.on('connection', async (socket) => {
 
     // Responsible gambling check — only enforced on real-money (royal) play.
     if (currency === 'royal') {
-      const rgCheck = await rg.checkRGLimits(socket.userId, buyIn);
+      const rgCheck = await rg.checkCanPlay(socket.userId);
       if (!rgCheck.ok) {
         socket.emit('error', { message: rgCheck.error || 'Access restricted by responsible gambling limits.' });
         return;
@@ -788,23 +853,16 @@ io.on('connection', async (socket) => {
 
     if (currentState?.phase === 'preflop' && !result.willStartHand) {
       const myCards = tableManager.getPlayerCards(tableId).find(p=>p.socketId===socket.id);
-      if (myCards?.cards?.length) socket.emit('dealCards', { cards: myCards.cards });
+      if (myCards?.cards?.length) socket.emit('dealCards', { cards: myCards.cards, tableId });
     }
 
-    if (result.willStartHand) {
-      setTimeout(() => {
-        const state = tableManager.getTableState(tableId);
-        if (state?.phase === 'preflop' && state.seats.length >= 2) {
-          io.to(tableId).emit('tableState', state);
-          dealCardsToAll(tableId);
-        }
-      }, 1000);
-    }
+    if (result.willStartHand) setTimeout(() => tryStartNewHand(tableId), 1000);
   }
 
-  socket.on('playerAction', async ({ tableId, action, amount, signals }) => {
+  on('playerAction', async ({ tableId, action, amount, signals }) => {
     const preState = tableManager.getTableState(tableId);
     const mySeat   = preState?.seats?.find(s => s.socketId === socket.id);
+    if (!mySeat) return socket.emit('error', { message: 'You are not seated at this table.' });
     const acOk = antiCheat.onAction(socket.id, socket.userId, action, tableId, {
       potSize:   preState?.pot || 0,
       stackSize: mySeat?.stack || 0,
@@ -819,7 +877,7 @@ io.on('connection', async (socket) => {
           id: `${String(socket.userId ?? socket.id).slice(-6)}-sig-${Date.now()}`,
           userId: socket.userId,
           socketIds: [socket.id],
-          playerName: sessions[socket.id]?.name || mySeat?.name || '?',
+          playerName: socket.username || mySeat?.name || '?',
           type: 'BOT_INTERACTION_SIGNATURE',
           severity: sigResult.botScore > 0.85 ? 3 : 2,
           severityName: sigResult.botScore > 0.85 ? 'HIGH' : 'MEDIUM',
@@ -830,54 +888,14 @@ io.on('connection', async (socket) => {
       }
     }
     if (mySeat) antiCheat.setPlayerStack(socket.id, socket.userId, mySeat.stack);
-    handHistory.recordAction(tableId, mySeat?.name || '?', action, amount, preState);
-
     const result = tableManager.handleAction(tableId, socket.id, action, amount);
     if (!result.ok) { socket.emit('error', { message: result.error }); return; }
-
-    const newState = tableManager.getTableState(tableId);
-    io.to(tableId).emit('tableState', newState);
-
-    if (tableManager.isTournamentTable(tableId)) {
-      await _afterTournAction(tableId, result);
-      return;
-    }
-
-    if (result.handOver) {
-      const hr = result.handResult;
-      const isShowdown = hr?.reason === 'showdown';
-      if (hr?.winner) {
-        const winnerSeat = preState?.seats?.find(s=>s.name===hr.winner);
-        const loserSeats = preState?.seats?.filter(s=>s.name!==hr.winner&&!s.folded);
-        // Resolve winner/loser userIds from the live socket registry so
-        // anti-cheat accumulation keys on the authenticated account, not
-        // the per-connection socketId. Seats don't carry userId.
-        const winnerUserId = winnerSeat?.socketId
-          ? io.sockets.sockets.get(winnerSeat.socketId)?.userId
-          : undefined;
-        loserSeats?.forEach(loser => {
-          const loserUserId = loser?.socketId
-            ? io.sockets.sockets.get(loser.socketId)?.userId
-            : undefined;
-          antiCheat.onHandResult(tableId, {
-            winner: hr.winner, loser: loser.name,
-            winnerSocket: winnerSeat?.socketId, loserSocket: loser.socketId,
-            winnerUserId, loserUserId,
-            amount: hr.amount || 0,
-            isShowdown,
-          });
-        });
-      }
-      io.to(tableId).emit('handResult', hr);
-      const _rec = handHistory.endHand(tableId, hr);
-      if (_rec) antiCheat.onHandComplete(tableId, _rec);
-      try { await settleHandChips(tableId, hr, 'showdown'); }
-      catch(e) { console.error(`[Settle] failed for ${tableId}:`, e.message); }
-      setTimeout(() => tryStartNewHand(tableId), 3500);
-    }
+    tableManager.noteActive(tableId, socket.id);
+    handHistory.recordAction(tableId, mySeat.name, action, amount, preState);
+    await _afterAction(tableId, result);
   });
 
-  socket.on('sngTableJoin', ({ tournId, playerName }) => {
+  on('sngTableJoin', ({ tournId }) => {
     const state = tournamentEngine.getState(tournId);
     if (!state) { socket.emit('error', { message: 'Tournament not found' }); return; }
     socket.emit('tournState', state);
@@ -885,8 +903,10 @@ io.on('connection', async (socket) => {
     io.to('admin').emit('tournState', state);
   });
 
-  socket.on('sitOut',       ({ tableId }) => { tableManager.setSitOut(tableId, socket.id, true);  io.to(tableId).emit('tableState', tableManager.getTableState(tableId)); });
-  socket.on('returnToTable',({ tableId }) => {
+  on('sitOut',       ({ tableId }) => { tableManager.setSitOut(tableId, socket.id, true);  io.to(tableId).emit('tableState', tableManager.getTableState(tableId)); });
+  on('returnToTable',({ tableId }) => {
+    // Only your own table: rooms also carry admin alerts and other tables' chat.
+    if (!tableManager.tablesForSocket(socket.id).includes(tableId)) return;
     _pendingSitOuts.delete(socket.id); // in case a request was queued
     tableManager.setSitOut(tableId, socket.id, false);
     socket.join(tableId);
@@ -897,7 +917,7 @@ io.on('connection', async (socket) => {
   // GG-style deferred sit-out: mid-hand and still live? queue it — the sweep
   // in tryStartNewHand flips the seat's sitOut before the next deal. Otherwise
   // sit out immediately.
-  socket.on('requestSitOut', ({ tableId }) => {
+  on('requestSitOut', ({ tableId }) => {
     const state = tableManager.getTableState(tableId);
     const seat  = state?.seats?.find(s => s.socketId === socket.id);
     if (!seat) return;
@@ -913,19 +933,19 @@ io.on('connection', async (socket) => {
     socket.emit('sitOutApplied', { tableId });
   });
 
-  socket.on('cancelSitOut', ({ tableId }) => {
+  on('cancelSitOut', ({ tableId }) => {
     _pendingSitOuts.delete(socket.id);
     socket.emit('sitOutCancelled', { tableId });
   });
 
-  socket.on('leaveTable', async ({ tableId }) => {
+  on('leaveTable', async ({ tableId }) => {
     await _performLeave(socket, tableId);
   });
 
   // GGPoker-style deferred leave: if the player is currently in a live hand,
   // mark them for post-hand removal so they can play the current hand out.
   // Otherwise leave immediately.
-  socket.on('requestLeave', async ({ tableId }) => {
+  on('requestLeave', async ({ tableId }) => {
     const state = tableManager.getTableState(tableId);
     const seat = state?.seats?.find(s => s.socketId === socket.id);
     const midHand = state && state.phase !== 'waiting' && state.phase !== 'starting';
@@ -938,19 +958,20 @@ io.on('connection', async (socket) => {
     await _performLeave(socket, tableId);
   });
 
-  socket.on('cancelLeave', ({ tableId }) => {
+  on('cancelLeave', ({ tableId }) => {
     _pendingLeaves.delete(socket.id);
     socket.emit('leaveCancelled', { tableId });
   });
-  socket.on('chatMessage', ({ tableId, playerName, message }) => {
+  on('chatMessage', ({ tableId, message }) => {
     // Rate limit: 1 message per 500ms
     const now = Date.now();
     if (now - (_chatLastTs.get(socket.id) || 0) < 500) return;
     _chatLastTs.set(socket.id, now);
     // Validate sender is actually in the room
-    if (!socket.rooms.has(tableId)) return;
+    if (typeof message !== 'string' || !message.trim()) return;
+    if (!tableManager.tablesForSocket(socket.id).includes(tableId)) return;
     // Use authenticated username if available, fall back to provided name
-    const from = socket.username || playerName;
+    const from = socket.username;
     antiCheat.onChat(socket.id, socket.userId, message);
     io.to(tableId).emit('chatMessage', { from, message: message.slice(0, 200), ts: now });
   });
@@ -967,7 +988,7 @@ io.on('connection', async (socket) => {
   };
   const _buyInError = (e) => (e.code === 'INSUFFICIENT' ? e.message : 'Could not process buy-in. Please try again.');
 
-  socket.on('tournRegister', _locked(async ({ tournId, playerName }) => {
+  on('tournRegister', _locked(async ({ tournId, playerName }) => {
     const tourn = tournamentEngine.get(tournId);
     if (!tourn) return socket.emit('error', { message: 'Tournament not found' });
     const now = Date.now();
@@ -981,7 +1002,12 @@ io.on('connection', async (socket) => {
 
     const buyIn = Number(tourn.buyIn) || 0;
     const currency = tourn.currency || 'royal';
+    if (currency === 'royal' && buyIn > 0) {
+      const allowed = await rg.checkCanPlay(socket.userId);
+      if (!allowed.ok) return socket.emit('error', { message: allowed.error });
+    }
 
+    if (lateRegOpen && !_roomForLateEntry(tourn)) return socket.emit('error', { message: 'No seats left in this tournament' });
     const result = lateRegOpen
       ? tournamentEngine.registerLate(tournId, socket.id, socket.username || playerName, socket.userId)
       : tournamentEngine.register(tournId, socket.id, socket.username || playerName, socket.userId);
@@ -1031,40 +1057,10 @@ io.on('connection', async (socket) => {
     io.to('tourn_' + tournId).emit('tournState', tournamentEngine.getState(tournId));
     io.to('admin').emit('tournState', tournamentEngine.getState(tournId));
 
-    // Late registration: seat the player at the smallest live table immediately.
-    if (result.late) {
-      const counts = {};
-      Object.keys(tourn.tables).forEach(tid => {
-        const s = tableManager.getTableState(tid);
-        counts[tid] = s ? s.seats.length : 0;
-      });
-      const targetTid = Object.keys(counts).sort((a,b) => counts[a]-counts[b])[0];
-      if (targetTid) {
-        const blindLevel = tourn.blindLevel || 0;
-        tableManager.joinTable(targetTid, socket.id, socket.username || playerName, tourn.startingStack);
-        // Update engine bookkeeping
-        const player = tourn.registeredPlayers.find(p => p.userId === socket.userId);
-        if (player) {
-          player.tableId = targetTid;
-          const s = tableManager.getTableState(targetTid);
-          player.seatIdx = s?.seats?.length ? s.seats.length - 1 : 0;
-          if (tourn.tables[targetTid]) tourn.tables[targetTid].seats.push({ socketId: socket.id, name: player.name, chips: tourn.startingStack });
-        }
-        const state = tableManager.getTableState(targetTid);
-        const newSeatIdx = state?.seats?.findIndex(x => x.socketId === socket.id) ?? 0;
-        socket.join(targetTid);
-        socket.emit('joinedTable', { tableId: targetTid, seat: newSeatIdx });
-        socket.emit('tournStarted', {
-          tournId,
-          tableId: targetTid,
-          state: { blinds: { sb: STD_BLINDS[blindLevel][0], bb: STD_BLINDS[blindLevel][1] } },
-        });
-        console.log(`[LateReg] ${socket.username || 'player'} joined ${tournId} at ${targetTid} seat ${newSeatIdx}`);
-      }
-    }
+    if (result.late) _seatLateEntrant(tourn, socket);
   }));
 
-  socket.on('tournReenter', _locked(async ({ tournId, playerName }) => {
+  on('tournReenter', _locked(async ({ tournId, playerName }) => {
     const tourn = tournamentEngine.get(tournId);
     if (!tourn) return socket.emit('error', { message: 'Tournament not found' });
     if (!socket.userId) return socket.emit('error', { message: 'Please sign in to re-enter.' });
@@ -1079,6 +1075,10 @@ io.on('connection', async (socket) => {
     const buyIn = Number(tourn.buyIn) || 0;
     const currency = tourn.currency || 'royal';
 
+    if (currency === 'royal' && buyIn > 0) {
+      const allowed = await rg.checkCanPlay(socket.userId);
+      if (!allowed.ok) return socket.emit('error', { message: allowed.error });
+    }
     const before = { ...tourn.registeredPlayers.find(p => p.userId === socket.userId) };
     const result = tournamentEngine.reenterPlayer(tournId, socket.id, socket.username || playerName, socket.userId);
     if (!result.ok) return socket.emit('error', { message: result.error });
@@ -1104,42 +1104,15 @@ io.on('connection', async (socket) => {
       }
     }
 
-    // Seat at smallest live table (mirrors late reg logic).
-    const counts = {};
-    Object.keys(tourn.tables).forEach(tid => {
-      const s = tableManager.getTableState(tid);
-      counts[tid] = s ? s.seats.length : 0;
-    });
-    const targetTid = Object.keys(counts).sort((a,b) => counts[a]-counts[b])[0];
-    if (targetTid) {
-      const blindLevel = tourn.blindLevel || 0;
-      tableManager.joinTable(targetTid, socket.id, socket.username || playerName, tourn.startingStack);
-      const player = tourn.registeredPlayers.find(p => p.userId === socket.userId);
-      if (player) {
-        player.tableId = targetTid;
-        const s = tableManager.getTableState(targetTid);
-        player.seatIdx = s?.seats?.length ? s.seats.length - 1 : 0;
-        if (tourn.tables[targetTid]) tourn.tables[targetTid].seats.push({ socketId: socket.id, name: player.name, chips: tourn.startingStack });
-      }
-      const state = tableManager.getTableState(targetTid);
-      const newSeatIdx = state?.seats?.findIndex(x => x.socketId === socket.id) ?? 0;
-      socket.join(targetTid);
-      socket.emit('joinedTable', { tableId: targetTid, seat: newSeatIdx });
-      socket.emit('tournStarted', {
-        tournId,
-        tableId: targetTid,
-        state: { blinds: { sb: STD_BLINDS[blindLevel][0], bb: STD_BLINDS[blindLevel][1] } },
-      });
-      socket.emit('tournReentered', { tournId, reentryCount: result.reentryCount, balance: await wallet.balance(socket.userId, currency), currency });
-      io.to('tourn_' + tournId).emit('tournState', tournamentEngine.getState(tournId));
-      console.log(`[Reenter] ${socket.username || 'player'} re-entered ${tournId} (entry #${result.reentryCount+1})`);
-    }
+    _seatLateEntrant(tourn, socket);
+    socket.emit('tournReentered', { tournId, reentryCount: result.reentryCount, balance: await wallet.balance(socket.userId, currency), currency });
+    io.to('tourn_' + tournId).emit('tournState', tournamentEngine.getState(tournId));
   }));
 
   // Manual rejoin: client explicitly asks to be seated back at their tournament table.
   // Used when the auto-reconnect on socket handshake didn't fire (e.g. user clicked
   // "Rejoin" from the lobby view). Server-side effect is the same as auto-reconnect.
-  socket.on('rejoinTournament', ({ tournId }) => {
+  on('rejoinTournament', ({ tournId }) => {
     if (!socket.userId) return socket.emit('error', { message: 'Please sign in.' });
     const tourn = tournamentEngine.get(tournId);
     if (!tourn) return socket.emit('error', { message: 'Tournament not found' });
@@ -1158,7 +1131,7 @@ io.on('connection', async (socket) => {
     socket.join('tourn_' + tournId);
     socket.join(tableId);
     const state = tableManager.getTableState(tableId);
-    const seatIdx = state?.seats?.findIndex(s => s.socketId === socket.id) ?? player.seatIdx ?? 0;
+    const seatIdx = tableManager.seatNumber(tableId, socket.id);
     const blindLevel = tourn.blindLevel || 0;
     socket.emit('tournReconnected', {
       tournId, tableId, seat: seatIdx,
@@ -1168,7 +1141,7 @@ io.on('connection', async (socket) => {
     console.log(`    [Rejoin] ${socket.username || socket.userId} → tourn ${tournId} table ${tableId} seat ${seatIdx}`);
   });
 
-  socket.on('tournUnregister', _locked(async ({ tournId }) => {
+  on('tournUnregister', _locked(async ({ tournId }) => {
     const tourn = tournamentEngine.get(tournId);
     if (!tourn) return socket.emit('error', { message: 'Tournament not found' });
     if (tourn.status !== 'registering' && tourn.status !== 'scheduled')
@@ -1189,7 +1162,10 @@ io.on('connection', async (socket) => {
                WHERE tourn_id=$1 AND user_id=$2 AND status='active'
                RETURNING buy_in, currency`,
               [tournId, socket.userId]);
-            for (const r of rows) await wallet.credit(socket.userId, Number(r.buy_in), r.currency, client);
+            for (const r of rows) {
+              await wallet.credit(socket.userId, Number(r.buy_in), r.currency, client);
+              await _undoEntryStats(client, socket.userId, r);
+            }
             await client.query(
               `UPDATE tournaments SET registered=$1, updated_at=now() WHERE id=$2`,
               [tourn.registeredPlayers.length, tournId]);
@@ -1212,10 +1188,14 @@ io.on('connection', async (socket) => {
   }));
 
   // ── Sit & Go ────────────────────────────────────────────────────
-  socket.on('sngJoin', _locked(async ({ sngId, buyIn }) => {
+  on('sngJoin', _locked(async ({ sngId, buyIn }) => {
     // Price, seats and stack come from the server's own list, never the client.
     const cfg = getSngConfig(sngId, buyIn);
     if (!cfg) return socket.emit('error', { message: 'Sit & Go not found' });
+    if (cfg.currency === 'royal') {
+      const allowed = await rg.checkCanPlay(socket.userId);
+      if (!allowed.ok) return socket.emit('error', { message: allowed.error });
+    }
     let tourn = tournamentEngine.getAll().find(t =>
       t.status === 'registering' &&
       t.sngId === sngId &&
@@ -1248,6 +1228,9 @@ io.on('connection', async (socket) => {
             `INSERT INTO tournament_entries (tourn_id, user_id, username, buy_in, currency, status)
              VALUES ($1, $2, $3, $4, $5, 'active')`,
             [tourn.id, socket.userId, socket.username, tourn.buyIn, tourn.currency]);
+          await client.query(
+            `UPDATE users SET mtt_played = mtt_played + 1, mtt_total_bought = mtt_total_bought + $1::numeric WHERE id=$2`,
+            [tourn.currency === 'royal' ? tourn.buyIn : 0, socket.userId]);
         });
       } else {
         await wallet.charge(socket.userId, tourn.buyIn, tourn.currency);
@@ -1267,62 +1250,13 @@ io.on('connection', async (socket) => {
     io.to('admin').emit('tournState', state);
 
     if (result.registered >= tourn.maxPlayers) {
-      setTimeout(() => {
-        const startResult = tournamentEngine.start(tourn.id, io);
-        if (!startResult.ok) return;
-
-        const blinds = STD_BLINDS[0]; // [sb, bb] at level 0
-
-        // Create real tableManager tables so sngAction can route to them
-        Object.entries(tourn.tables).forEach(([tid, tbl]) => {
-          tableManager.createTable(tid, {
-            name: (tourn.name || 'SNG') + ' Table',
-            sb: blinds[0], bb: blinds[1],
-            maxSeats: tbl.seats.length,
-            isTournament: true,
-          });
-          tbl.seats.forEach(p => {
-            tableManager.joinTable(tid, p.socketId, p.name, p.chips);
-          });
-        });
-
-        io.to('tourn_' + tourn.id).emit('sngStarting', {
-          tournId: tourn.id,
-          state: tournamentEngine.getState(tourn.id),
-        });
-        io.to('admin').emit('tournState', tournamentEngine.getState(tourn.id));
-
-        // After the 5s countdown shown on clients, send each player to their table
-        setTimeout(() => {
-          tourn.registeredPlayers.forEach(p => {
-            const pSocket = io.sockets.sockets.get(p.socketId);
-            if (!pSocket || !p.tableId) return;
-            pSocket.join(p.tableId);
-            pSocket.emit('sngTableReady', {
-              tournId: tourn.id,
-              tableId: p.tableId,
-              state: { blinds: { sb: blinds[0], bb: blinds[1], ante: blinds[2] || 0 } },
-            });
-          });
-          // Start first hand and register auto-fold for each table
-          Object.keys(tourn.tables).forEach(tid => {
-            tryStartNewHand(tid);
-            tableManager.onAutoFold(tid, (autoTid, foldResult) => {
-              if (foldResult?.handOver) return _afterTournAction(autoTid, foldResult);
-              const s = tableManager.getTableState(autoTid);
-              if (s) io.to(autoTid).emit('tableState', s);
-              if (s?.phase === 'waiting' || s?.phase === 'starting') {
-                setTimeout(() => tryStartNewHand(autoTid), 3500);
-              }
-            });
-          });
-        }, 5500);
-      }, 5000);
+      io.to('tourn_' + tourn.id).emit('sngStarting', { tournId: tourn.id, state: tournamentEngine.getState(tourn.id) });
+      setTimeout(() => _launchTournament(tourn).catch(e => console.error('[SNG] start failed:', e.message)), 5000);
     }
   }));
 
   // ── SNG game action (player fold/call/raise during an SNG) ─────
-  socket.on('sngAction', async ({ sngId: tournId, action, amount }) => {
+  on('sngAction', async ({ sngId: tournId, action, amount }) => {
     // wire field is 'sngId' for back-compat, but it carries the tournament instance id
     const tourn = tournamentEngine.get(tournId);
     if (!tourn || tourn.status !== 'running') {
@@ -1349,40 +1283,23 @@ io.on('connection', async (socket) => {
     });
     if (acOk === false) { socket.emit('error', { message: 'Action rate limited' }); return; }
 
-    // Mirror the cash-path recordAction so onHandComplete's actions[] is
-    // populated for tournament hands too (collusion detectors need it).
-    handHistory.recordAction(tableId, mySeat?.name || '?', action, amount, preState);
-
     const result = tableManager.handleAction(tableId, socket.id, action, amount);
     if (!result.ok) { socket.emit('error', { message: result.error }); return; }
-
-    const newState = tableManager.getTableState(tableId);
-    io.to(tableId).emit('tableState', newState);
-
-    if (result.handOver) {
-      await _processTournHandOver(tableId, tournId, result);
-    } else {
-      _playBotIfActive(tableId, tournId);
-    }
+    tableManager.noteActive(tableId, socket.id);
+    handHistory.recordAction(tableId, mySeat?.name || '?', action, amount, preState);
+    await _afterAction(tableId, result);
   });
 
   // ── Time bank (extra time on a decision) ────────────────────────
-  socket.on('requestTimeBank', ({ tableId }) => {
-    const state = tableManager.getTableState(tableId);
-    const seat  = state?.seats?.find(s => s.socketId === socket.id);
-    if (!seat || !seat.acting) {
-      socket.emit('error', { message: 'Not your turn' });
-      return;
-    }
-    if (typeof tableManager.grantTimeBank === 'function') {
-      tableManager.grantTimeBank(tableId, socket.id);
-    }
-    socket.emit('timeBankGranted', { secondsAdded: 30 });
-    io.to(tableId).emit('tableState', tableManager.getTableState(tableId));
+  on('requestTimeBank', ({ tableId }) => {
+    const bank = tableManager.grantTimeBank(tableId, socket.id);
+    if (!bank) return socket.emit('error', { message: 'No extra time available right now' });
+    socket.emit('timeBankStatus', { remaining: bank.remaining });
+    io.to(tableId).emit('timeBankUsed', { player: socket.username, secondsAdded: bank.added, bankRemaining: bank.remaining });
   });
 
   // ── Run It Twice ────────────────────────────────────────────────
-  socket.on('ritResponse', ({ tableId, accept }) => {
+  on('ritResponse', ({ tableId, accept }) => {
     if (typeof tableManager.setRitResponse === 'function') {
       tableManager.setRitResponse(tableId, socket.id, accept);
       io.to(tableId).emit('tableState', tableManager.getTableState(tableId));
@@ -1390,7 +1307,7 @@ io.on('connection', async (socket) => {
   });
 
   // ── Muck or Show ────────────────────────────────────────────────
-  socket.on('muckOrShow', ({ tableId, show }) => {
+  on('muckOrShow', ({ tableId, show }) => {
     if (typeof tableManager.setMuckOrShow === 'function') {
       tableManager.setMuckOrShow(tableId, socket.id, show);
       io.to(tableId).emit('cardsRevealed', { socketId: socket.id, revealed: show });
@@ -1398,7 +1315,7 @@ io.on('connection', async (socket) => {
   });
 
   // ── Rabbit Hunt ─────────────────────────────────────────────────
-  socket.on('rabbitHunt', ({ tableId }) => {
+  on('rabbitHunt', ({ tableId }) => {
     if (typeof tableManager.getRabbitCards === 'function') {
       const cards = tableManager.getRabbitCards(tableId);
       socket.emit('rabbitCards', { cards });
@@ -1408,7 +1325,7 @@ io.on('connection', async (socket) => {
   });
 
   // ── Equity calculator ────────────────────────────────────────────
-  socket.on('calcEquity', ({ holeCards, board, numOpponents }) => {
+  on('calcEquity', ({ holeCards, board, numOpponents }) => {
     const handStrength = _quickEquity(holeCards, board, numOpponents || 1);
     socket.emit('equityResult', {
       equity: handStrength,
@@ -1416,14 +1333,14 @@ io.on('connection', async (socket) => {
     });
   });
 
-  socket.on('joinAdmin', ({ secret }) => {
+  on('joinAdmin', async ({ secret }) => {
     if (secret === (ADMIN_SECRET)) {
       socket.join('admin');
       socket.emit('adminSnapshot', {
         tables: tableManager.getTableList().map(t=>({ ...t, state: tableManager.getTableState(t.id) })),
         tournaments: tournamentEngine.getAll().map(t=>tournamentEngine.getState(t.id)),
         antiCheat: antiCheat.getDashboard(),
-        handHistory: handHistory.getStats(),
+        handHistory: await handHistory.getStats(),
         assets: _pushedAssets,
       });
       console.log(`    Admin connected: ${socket.id}`);
@@ -1432,30 +1349,21 @@ io.on('connection', async (socket) => {
     }
   });
 
-  socket.on('adminCreateTournament', ({ secret, config }) => {
+  on('adminCreateTournament', ({ secret, config }) => {
     if (secret !== (ADMIN_SECRET)) return;
     const t = tournamentEngine.createTournament({ ...config, adminCreated:true });
     io.to('admin').emit('tournCreated', tournamentEngine.getState(t.id));
   });
 
-  socket.on('adminStartTournament', async ({ secret, tournId }) => {
+  on('adminStartTournament', async ({ secret, tournId }) => {
     if (secret !== ADMIN_SECRET) return socket.emit('error', { message: 'adminStartTournament: bad admin secret' });
     const tourn = tournamentEngine.get(tournId);
     if (!tourn) return socket.emit('error', { message: 'Tournament not found' });
-    if (tourn.persistent) {
-      if (tourn.status === 'scheduled') tournamentEngine.setStatus(tournId, 'registering');
-      if (tourn.registeredPlayers.length < 2) {
-        socket.emit('error', { message: 'Need at least 2 players (register bots first)' });
-        return;
-      }
-      await _launchPersistentTournament(tourn);
-      return;
-    }
-    const result = tournamentEngine.start(tournId, io);
-    if (result.ok) io.emit('tournStarted', tournamentEngine.getState(tournId));
+    const result = await _tournAdmin.start(tournId);
+    if (!result.ok) socket.emit('error', { message: result.error });
   });
 
-  socket.on('adminFillWithBots', ({ secret, tournId, count }) => {
+  on('adminFillWithBots', ({ secret, tournId, count }) => {
     if (secret !== ADMIN_SECRET) return socket.emit('error', { message: 'adminFillWithBots: bad admin secret' });
     const tourn = tournamentEngine.get(tournId);
     if (!tourn) return socket.emit('error', { message: 'Tournament not found' });
@@ -1476,42 +1384,35 @@ io.on('connection', async (socket) => {
 
   // Force-cancel any tournament (scheduled/registering/running/paused) and refund all active
   // ledger entries. Cleans up dangling running tournaments during testing.
-  socket.on('adminCancelTournament', async ({ secret, tournId }) => {
+  on('adminCancelTournament', async ({ secret, tournId }) => {
     if (secret !== ADMIN_SECRET) return socket.emit('error', { message: 'adminCancelTournament: bad admin secret' });
     const tourn = tournamentEngine.get(tournId);
     if (!tourn) return socket.emit('error', { message: 'Tournament not found' });
-    if (tourn.blindTimer) clearInterval(tourn.blindTimer);
-    // Remove any tableManager tables belonging to this tournament
-    Object.keys(tourn.tables || {}).forEach(tid => {
-      try { tableManager.removeTable(tid); } catch(_) {}
-      antiCheat.onTableRemoved(tid);
-      _preflopActors.delete(tid);
-    });
-    await _cancelAndRefundTournament(tourn, 'admin_cancel');
-    io.emit('tournState', tournamentEngine.getState(tournId));
+    const result = await _tournAdmin.cancel(tournId);
+    if (!result.ok) return socket.emit('error', { message: result.error });
     console.log(`[Admin] Cancelled tournament ${tournId}`);
     socket.emit('adminTournCancelled', { tournId });
   });
 
-  socket.on('adminPauseTournament', ({ secret, tournId }) => {
+  on('adminPauseTournament', ({ secret, tournId }) => {
     if (secret !== (ADMIN_SECRET)) return;
     tournamentEngine.pause(tournId);
     io.emit('tournPaused', { id:tournId });
   });
 
-  socket.on('adminBroadcast', ({ secret, message }) => {
+  on('adminBroadcast', ({ secret, message }) => {
     if (secret !== (ADMIN_SECRET)) return;
     io.emit('adminBroadcast', { message, timestamp: Date.now() });
   });
 
-  socket.on('adminKickPlayer', ({ secret, socketId, reason }) => {
+  on('adminKickPlayer', ({ secret, socketId, reason }) => {
     if (secret !== (ADMIN_SECRET)) return;
     io.to(socketId).emit('kicked', { reason: reason || 'Removed by admin' });
     _ejectSocket(socketId).catch(e => console.error('[Kick]', e.message));
   });
 
   // ── Admin asset push (Blender table / background) ──────────────
-  socket.on('adminPushAsset', ({ secret, type, name, pushedAt, dataUrl, cameraRadius }) => {
+  on('adminPushAsset', ({ secret, type, name, pushedAt, dataUrl, cameraRadius }) => {
     if (secret !== (ADMIN_SECRET)) return;
     const ts = pushedAt || new Date().toISOString();
     if (dataUrl) {
@@ -1530,7 +1431,7 @@ io.on('connection', async (socket) => {
     console.log(`[Assets] Admin pushed ${type} "${name||'?'}" (${dataUrl ? Math.round(dataUrl.length/1024)+'KB' : 'no data'}) → ${playerCount} clients`);
   });
 
-  socket.on('disconnect', async () => {
+  on('disconnect', async () => {
     console.log(`[-] ${socket.id}`);
     _chatLastTs.delete(socket.id);
     _pendingLeaves.delete(socket.id);
@@ -1543,19 +1444,7 @@ io.on('connection', async (socket) => {
     const { affected: atTable, handResults } = tableManager.markDisconnected(socket.id);
     atTable.forEach(tid => io.to(tid).emit('tableState', tableManager.getTableState(tid)));
 
-    // Emit and settle any hand that ended because of the immediate fold
-    for (const { tableId, handResult: hr } of handResults) {
-      if (tableManager.isTournamentTable(tableId)) {
-        _afterTournAction(tableId, { ok: true, handOver: true, handResult: hr });
-        continue;
-      }
-      io.to(tableId).emit('handResult', hr);
-      const _rec = handHistory.endHand(tableId, hr);
-      if (_rec) antiCheat.onHandComplete(tableId, _rec);
-      try { await settleHandChips(tableId, hr, 'fold'); }
-      catch(e) { console.error(`[Settle] failed for ${tableId}:`, e.message); }
-      setTimeout(() => tryStartNewHand(tableId), 3500);
-    }
+    for (const { tableId, handResult } of handResults) _afterAction(tableId, { ok: true, handOver: true, handResult });
 
     // Split into cash-table seats vs tournament-table seats. Tournament seats are held
     // indefinitely so the player can reconnect and rejoin — the auto-fold timer takes
@@ -1580,7 +1469,6 @@ io.on('connection', async (socket) => {
         timer: setTimeout(async () => {
           delete pendingRemovals[key];
           await _removeCashSeat(userId, socketId, tableId);
-          rg.endSession(userId).catch(() => {});
           console.log(`    [DC] ${socketId} timed out — cash seat removed at ${tableId}`);
         }, 60000),
       };
@@ -1589,29 +1477,10 @@ io.on('connection', async (socket) => {
   });
 });
 
-// Auto-fold callbacks — fired when a sit-out player's 20s timer expires.
-// result is the return value of handleAction (may be handOver:true).
-tableManager.getTableList().map(t => t.id).forEach(tableId => {
-  tableManager.onAutoFold(tableId, async (tid, result) => {
-    try {
-      const state = tableManager.getTableState(tid);
-      if (!state) return;
-      io.to(tid).emit('tableState', state);
-
-      if (result?.handOver && result?.handResult) {
-        const hr = result.handResult;
-        io.to(tid).emit('handResult', hr);
-        const _rec = handHistory.endHand(tid, hr);
-        if (_rec) antiCheat.onHandComplete(tid, _rec);
-        try { await settleHandChips(tid, hr, 'fold'); }
-        catch(e) { console.error(`[Settle] failed for ${tid}:`, e.message); }
-        setTimeout(() => tryStartNewHand(tid), 3500);
-      } else if (state.phase === 'starting' || state.phase === 'waiting') {
-        setTimeout(() => tryStartNewHand(tid), 3500);
-      }
-    } catch(e) { console.error('[AutoFold]', e.message); }
-  });
-});
+// A player's time ran out and the table acted for them.
+tableManager.getTableList().forEach(t => tableManager.onAutoFold(t.id, (tableId, result) => {
+  _afterAction(tableId, result).catch(e => console.error('[AutoFold]', e.message));
+}));
 
 // Track last reality-check per user (userId → timestamp)
 const _lastRealityCheck = {};
@@ -1625,14 +1494,20 @@ setInterval(async () => {
       const result = await rg.checkSessionLimitAsync(skt.userId);
       if (!result.ok) {
         skt.emit('sessionLimitReached', { message: result.error, elapsed: result.elapsed });
+        // The site leaves by itself; make sure of it here, after the current hand.
+        for (const tid of tableManager.tablesForSocket(skt.id)) {
+          if (tableManager.isTournamentTable(tid)) continue;
+          if (tableManager.isHandInProgress(tid)) _pendingLeaves.set(skt.id, { tableId: tid });
+          else _performLeave(skt, tid).catch(() => {});
+        }
         continue; // already kicked — skip reality check
       }
       // Reality check — emit if elapsed minutes since last check ≥ realityCheckMins
-      if (result.elapsed != null && result.limit != null) {
+      if (result.elapsed != null) {
         const rg2 = await rg.getUserRG(skt.userId);
         const rcMins = rg2.realityCheckMins || 60;
-        const lastRC = _lastRealityCheck[skt.userId] || 0;
-        const msSinceLastRC = Date.now() - lastRC;
+        const since = Math.max(_lastRealityCheck[skt.userId] || 0, Date.now() - result.elapsed * 60000);
+        const msSinceLastRC = Date.now() - since;
         if (msSinceLastRC >= rcMins * 60000) {
           _lastRealityCheck[skt.userId] = Date.now();
           skt.emit('realityCheck', {
@@ -1684,70 +1559,119 @@ antiCheat.on('alert', (alert) => {
   }
 });
 
-// Move a persistent tournament from 'registering' to 'running': seat players, create tables, notify.
-async function _launchPersistentTournament(tourn) {
-  // Guard: don't relaunch a tournament that's already running/finished.
-  if (tourn.status === 'running' || tourn.status === 'finished' || tourn.status === 'cancelled') {
-    console.warn(`[TournLaunch] ${tourn.id} already ${tourn.status}, skipping relaunch`);
-    return;
-  }
-  // Refresh socketIds — registration may have been hours ago and users may have reconnected.
-  const connectedByUser = new Map();
-  for (const skt of io.sockets.sockets.values()) {
-    if (skt.userId) connectedByUser.set(skt.userId, skt.id);
-  }
+// Start any tournament or Sit & Go: seat everyone, create the tables, deal.
+async function _launchTournament(tourn) {
+  if (['running', 'finished', 'cancelled'].includes(tourn.status)) return { ok: false, error: 'Already ' + tourn.status };
+  // People may have registered hours ago and reconnected since. Anyone not here
+  // now still gets their seat and is blinded out until they come back.
+  const online = new Map();
+  for (const skt of io.sockets.sockets.values()) if (skt.userId) online.set(skt.userId, skt.id);
   for (const p of tourn.registeredPlayers) {
-    if (p.isBot) continue; // bots have their own synthetic socketId
-    if (p.userId) p.socketId = connectedByUser.get(p.userId) || null;
+    if (p.isBot) continue;
+    p.socketId = online.get(p.userId) || `offline_${p.userId}`;
+    p.disconnected = !online.has(p.userId);
   }
 
   const startResult = tournamentEngine.start(tourn.id, io);
-  if (!startResult.ok) {
-    console.error(`[TournLaunch] ${tourn.id} start failed:`, startResult.error);
-    return;
+  if (!startResult.ok) return startResult;
+  const [sb, bb, ante] = STD_BLINDS[tourn.blindLevel || 0];
+  for (const tid of Object.keys(tourn.tables)) {
+    _createTournTable(tourn, tid);
+    for (const p of tourn.tables[tid].seats) {
+      const away = !p.socketId.startsWith('bot_') && !io.sockets.sockets.has(p.socketId);
+      tableManager.joinTable(tid, p.socketId, p.name, p.chips, { away });
+    }
   }
-  const blinds = STD_BLINDS[tourn.blindLevel || 0];
-  Object.entries(tourn.tables).forEach(([tid, tbl]) => {
-    tableManager.createTable(tid, {
-      name: (tourn.name || 'Tournament') + ' Table',
-      sb: blinds[0], bb: blinds[1], ante: blinds[2] || 0,
-      maxSeats: tbl.seats.length,
-      isTournament: true,
-    });
-    tbl.seats.forEach(p => {
-      if (p.socketId) tableManager.joinTable(tid, p.socketId, p.name, p.chips);
-    });
-  });
-  tourn.registeredPlayers.forEach(p => {
-    if (p.isBot || !p.socketId || !p.tableId) return;
+  for (const p of tourn.registeredPlayers) {
     const pSocket = io.sockets.sockets.get(p.socketId);
-    if (!pSocket) return;
+    if (!pSocket || !p.tableId) continue;
+    pSocket.join('tourn_' + tourn.id);
     pSocket.join(p.tableId);
     // Tell the client which seat is theirs so action buttons can render.
-    pSocket.emit('joinedTable', { tableId: p.tableId, seat: p.seatIdx ?? 0 });
-    pSocket.emit('tournStarted', {
-      tournId: tourn.id,
-      tableId: p.tableId,
-      state: { blinds: { sb: blinds[0], bb: blinds[1], ante: blinds[2] || 0 } },
+    pSocket.emit('joinedTable', { tableId: p.tableId, seat: tableManager.seatNumber(p.tableId, p.socketId) });
+    pSocket.emit(tourn.isSNG ? 'sngTableReady' : 'tournStarted', {
+      tournId: tourn.id, tableId: p.tableId, state: { blinds: { sb, bb, ante: ante || 0 } },
     });
-  });
-  await dbQuery(`UPDATE tournaments SET status='running', updated_at=now() WHERE id=$1`, [tourn.id]);
-  Object.keys(tourn.tables).forEach(tid => {
-    tryStartNewHand(tid);
-    _playBotIfActive(tid, tourn.id);
-    tableManager.onAutoFold(tid, (autoTid, foldResult) => {
-      if (foldResult?.handOver) return _afterTournAction(autoTid, foldResult);
-      const s = tableManager.getTableState(autoTid);
-      if (s) io.to(autoTid).emit('tableState', s);
-      if (s?.phase === 'waiting' || s?.phase === 'starting') {
-        setTimeout(() => tryStartNewHand(autoTid), 3500);
-      }
-      _playBotIfActive(autoTid, tourn.id);
-    });
-  });
+  }
+  if (tourn.persistent) await dbQuery(`UPDATE tournaments SET status='running', updated_at=now() WHERE id=$1`, [tourn.id]);
+  _dealTournament(tourn.id);
   io.emit('tournState', tournamentEngine.getState(tourn.id));
-  console.log(`[TournLaunch] ${tourn.id} → running with ${tourn.registeredPlayers.length} players (${tourn.registeredPlayers.filter(p=>p.isBot).length} bots)`);
+  console.log(`[TournLaunch] ${tourn.id} → running with ${tourn.registeredPlayers.length} players`);
+  return { ok: true };
 }
+
+function _createTournTable(tourn, tid) {
+  const [sb, bb, ante] = STD_BLINDS[tourn.blindLevel || 0];
+  tableManager.createTable(tid, {
+    name: (tourn.name || 'Tournament') + ' Table', sb, bb, ante: ante || 0,
+    // Tournament tables must have room for players moved in from other tables.
+    maxSeats: tourn.isSNG ? tourn.maxPlayers : 9,
+    isTournament: true,
+  });
+  tableManager.onAutoFold(tid, (autoTid, result) => {
+    _afterAction(autoTid, result).catch(e => console.error('[AutoFold]', e.message));
+  });
+}
+
+// Start the next hand at every table that is ready for one.
+function _dealTournament(tournId) {
+  const t = tournamentEngine.get(tournId);
+  if (!t || t.status !== 'running') return;
+  _applyTableBalancing(tournId);
+  Object.keys(t.tables).forEach(tid => tryStartNewHand(tid));
+}
+tournamentEngine.onBreakEnd = _dealTournament;
+
+// Late entrants go to the emptiest table, or a new one if all are full.
+function _roomForLateEntry(tourn) {
+  const n = Object.keys(tourn.tables).length;
+  return tourn.registeredPlayers.filter(p => !p.eliminated).length < Math.max(n, Math.ceil(tourn.maxPlayers / 9)) * 9;
+}
+function _seatLateEntrant(tourn, socket) {
+  const player = tourn.registeredPlayers.find(p => p.userId === socket.userId && !p.eliminated);
+  const count  = tid => tableManager.getTableState(tid)?.seats.length ?? 9;
+  let tid = Object.keys(tourn.tables).sort((a, b) => count(a) - count(b))[0];
+  if (!tid || count(tid) >= 9) {
+    let n = 0;
+    while (tourn.tables[`${tourn.id}_table${n}`]) n++;
+    tid = `${tourn.id}_table${n}`;
+    tourn.tables[tid] = { id: tid, seats: [] };
+    _createTournTable(tourn, tid);
+  }
+  tableManager.joinTable(tid, socket.id, socket.username, tourn.startingStack);
+  tourn.tables[tid].seats.push({ socketId: socket.id, name: socket.username, chips: tourn.startingStack });
+  player.tableId = tid;
+  const [sb, bb, ante] = STD_BLINDS[tourn.blindLevel || 0];
+  socket.join('tourn_' + tourn.id);
+  socket.join(tid);
+  socket.emit('joinedTable', { tableId: tid, seat: tableManager.seatNumber(tid, socket.id) });
+  socket.emit('tournStarted', { tournId: tourn.id, tableId: tid, state: { blinds: { sb, bb, ante: ante || 0 } } });
+  setTimeout(() => _dealTournament(tourn.id), 500);
+}
+
+// Used by both the admin socket events and the admin REST API.
+const _tournAdmin = {
+  async start(id) {
+    const t = tournamentEngine.get(id);
+    if (!t) return { ok: false, error: 'Tournament not found' };
+    if (t.status === 'scheduled') tournamentEngine.setStatus(id, 'registering');
+    if (t.registeredPlayers.length < 2) return { ok: false, error: 'Need at least 2 players (register bots first)' };
+    return _launchTournament(t);
+  },
+  async cancel(id) {
+    const t = tournamentEngine.get(id);
+    if (!t) return { ok: false, error: 'Tournament not found' };
+    if (t.status === 'finished') return { ok: false, error: 'Tournament already finished' };
+    const ok = await _cancelAndRefundTournament(t, 'admin_cancel');
+    io.emit('tournState', tournamentEngine.getState(id));
+    return ok ? { ok } : { ok, error: 'Refund failed — nothing was paid back. Try again.' };
+  },
+  resume(id) {
+    if (tournamentEngine.get(id)?.status !== 'paused') return;
+    tournamentEngine.resume(id, io);
+    _dealTournament(id);
+  },
+};
 
 // ── Bot auto-play (test tool) ──────────────────────────────────────────
 function _pickBotAction(state, seat) {
@@ -1760,6 +1684,8 @@ function _pickBotAction(state, seat) {
 }
 
 function _playBotIfActive(tableId, tournId) {
+  const now = tableManager.getTableState(tableId)?.seats.find(s => s.acting);
+  if (!now?.socketId?.startsWith('bot_')) return;
   setTimeout(async () => {
     const state = tableManager.getTableState(tableId);
     if (!state) return;
@@ -1769,158 +1695,104 @@ function _playBotIfActive(tableId, tournId) {
     const decision = _pickBotAction(state, actor);
     const result = tableManager.handleAction(tableId, actor.socketId, decision.action, decision.amount);
     if (!result.ok) { console.log(`[Bot] handleAction rejected for ${actor.name}: ${result.error}`); return; }
-    const newState = tableManager.getTableState(tableId);
-    io.to(tableId).emit('tableState', newState);
-    if (result.handOver) {
-      await _processTournHandOver(tableId, tournId, result);
-    } else {
-      _playBotIfActive(tableId, tournId);
-    }
+    await _afterAction(tableId, result);
   }, 700);
 }
 
-// Shared hand-over post-processing for both sngAction and bot-driven actions.
+// A refunded entry shouldn't count as a tournament played.
+function _undoEntryStats(client, userId, { buy_in, currency }) {
+  return client.query(
+    `UPDATE users SET mtt_played = GREATEST(0, mtt_played - 1),
+                      mtt_total_bought = GREATEST(0, mtt_total_bought - $1::numeric) WHERE id=$2`,
+    [currency === 'gold' ? 0 : buy_in, userId]);
+}
+
+// Record a finishing place and pay any prize, whether or not the player is
+// still connected.
+async function _payFinisher(tourn, userId, place, prize) {
+  if (!userId) return; // bot
+  const currency = tourn.currency || 'royal';
+  try {
+    if (getPool()) {
+      await withTransaction(async (client) => {
+        if (prize > 0) await wallet.credit(userId, prize, currency, client);
+        await client.query(
+          `UPDATE tournament_entries SET status='settled', prize=$1, updated_at=now()
+           WHERE tourn_id=$2 AND user_id=$3 AND status='active'`,
+          [prize, tourn.id, userId]);
+        // Best finish and money won: real play only, gold is free play.
+        const real = currency === 'royal';
+        await client.query(
+          `UPDATE users SET
+             mtt_best_finish  = CASE WHEN $4 THEN LEAST(COALESCE(mtt_best_finish, 999999), $1) ELSE mtt_best_finish END,
+             mtt_biggest_cash = CASE WHEN $4 THEN GREATEST(mtt_biggest_cash, $2::numeric) ELSE mtt_biggest_cash END,
+             mtt_total_won    = mtt_total_won + CASE WHEN $4 THEN $2::numeric ELSE 0 END,
+             mtt_itm_count    = mtt_itm_count + CASE WHEN $4 AND $2::numeric > 0 THEN 1 ELSE 0 END,
+             mtt_wins         = mtt_wins + CASE WHEN $1 = 1 THEN 1 ELSE 0 END
+           WHERE id=$3`,
+          [place, prize, userId, real]);
+      });
+    } else if (prize > 0) {
+      await wallet.credit(userId, prize, currency);
+    }
+  } catch (e) {
+    console.error(`[TournLedger] PAYOUT FAILED: ${userId} place ${place} prize ${prize} in ${tourn.id}:`, e.message);
+    return;
+  }
+  for (const skt of io.sockets.sockets.values()) {
+    if (skt.userId !== userId) continue;
+    if (prize > 0) await _emitBalance(skt, currency).catch(() => {});
+  }
+  checkAchievementsForUser(userId).then(newly => {
+    if (!newly.length) return;
+    for (const skt of io.sockets.sockets.values())
+      if (skt.userId === userId) skt.emit('achievementsUnlocked', { achievements: newly });
+  }).catch(() => {});
+}
+
+// A tournament hand ended: knock out busted players, pay them, then either
+// finish the tournament or deal the next hands.
 async function _processTournHandOver(tableId, tournId, result) {
   const tourn = tournamentEngine.get(tournId);
   if (!tourn) return;
+  io.to(tableId).emit('tableState', tableManager.getTableState(tableId));
   io.to(tableId).emit('handResult', result.handResult);
+  const record = handHistory.endHand(tableId, result.handResult);
+  if (record) antiCheat.onHandComplete(tableId, record);
 
-  const postState = tableManager.getTableState(tableId);
-  if (postState?.seats) {
-    for (const seat of postState.seats.filter(s => s.stack <= 0)) {
-      const elim = tournamentEngine.eliminatePlayer(tournId, seat.socketId);
-      if (!elim) continue;
-      // Emit ITM banner if they cashed
-      if (elim.prize > 0) {
-        io.to(seat.socketId).emit('tournITM', { place: elim.place, prize: elim.prize });
-      }
-      const elimSkt = io.sockets.sockets.get(seat.socketId);
-      if (elimSkt?.userId) {
-        const tCurrency = (tournamentEngine.get(tournId)?.currency) || 'royal';
-        try {
-          if (getPool()) {
-            await withTransaction(async (client) => {
-              if (elim.prize > 0) await wallet.credit(elimSkt.userId, elim.prize, tCurrency, client);
-              await client.query(
-                `UPDATE tournament_entries SET status='settled', prize=$1, updated_at=now()
-                 WHERE tourn_id=$2 AND user_id=$3 AND status='active'`,
-                [elim.prize, tournId, elimSkt.userId]);
-              // MTT stats: royal only — gold play is free-play so it doesn't affect real-money stats.
-              if (tCurrency === 'royal') {
-                await client.query(
-                  `UPDATE users SET
-                     mtt_best_finish  = LEAST(COALESCE(mtt_best_finish, 999999), $1),
-                     mtt_biggest_cash = GREATEST(mtt_biggest_cash, $2),
-                     mtt_total_won    = mtt_total_won + $2,
-                     mtt_itm_count    = mtt_itm_count + CASE WHEN $2 > 0 THEN 1 ELSE 0 END
-                   WHERE id=$3`,
-                  [elim.place, elim.prize || 0, elimSkt.userId]);
-              }
-            });
-          } else if (elim.prize > 0) {
-            await wallet.credit(elimSkt.userId, elim.prize, tCurrency);
-          }
-          if (elim.prize > 0) await _emitBalance(elimSkt, tCurrency);
-          // Achievement check after bust — ITM, first tourney win, high roller, etc.
-          checkAchievementsForUser(elimSkt.userId).then(newly => {
-            if (newly.length) elimSkt.emit('achievementsUnlocked', { achievements: newly });
-          }).catch(() => {});
-        } catch(e) { console.error('[TournLedger]', e.message); }
-      }
-      io.to(seat.socketId).emit('sngEliminated', {
-        place: elim.place, prize: elim.prize, remainingPlayers: elim.remaining,
-      });
-      tableManager.leaveTable(tableId, seat.socketId);
-    }
+  // Several busts in one hand: whoever started it with fewer chips finishes lower.
+  const busted = (tableManager.getTableState(tableId)?.seats || [])
+    .filter(s => s.stack <= 0)
+    .sort((a, b) => a.startStack - b.startStack);
+  for (const seat of busted) {
+    const elim = tournamentEngine.eliminatePlayer(tournId, seat.socketId);
+    tableManager.leaveTable(tableId, seat.socketId);
+    if (!elim) continue;
+    if (elim.prize > 0) io.to(seat.socketId).emit('tournITM', { place: elim.place, prize: elim.prize });
+    io.to(seat.socketId).emit('sngEliminated', { place: elim.place, prize: elim.prize, remainingPlayers: elim.remaining });
+    await _payFinisher(tourn, elim.userId, elim.place, elim.prize || 0);
   }
 
-  const updatedTourn = tournamentEngine.get(tournId);
-  if (updatedTourn.status === 'finished') {
-    const winnerPlayer = updatedTourn.registeredPlayers.find(p => p.place === 1);
-    const wSkt = winnerPlayer ? io.sockets.sockets.get(winnerPlayer.socketId) : null;
-    if (wSkt?.userId) {
-      const wPrize = winnerPlayer.prize || 0;
-      const tCurrency = updatedTourn.currency || 'royal';
-      try {
-        if (getPool()) {
-          await withTransaction(async (client) => {
-            if (wPrize > 0) await wallet.credit(wSkt.userId, wPrize, tCurrency, client);
-            await client.query(
-              `UPDATE tournament_entries SET status='settled', prize=$1, updated_at=now()
-               WHERE tourn_id=$2 AND user_id=$3 AND status='active'`,
-              [wPrize, tournId, wSkt.userId]);
-            // MTT stats: royal only — gold play is free-play, doesn't count.
-            if (tCurrency === 'royal') {
-              await client.query(
-                `UPDATE users SET
-                   mtt_best_finish  = LEAST(COALESCE(mtt_best_finish, 999999), 1),
-                   mtt_biggest_cash = GREATEST(mtt_biggest_cash, $1),
-                   mtt_total_won    = mtt_total_won + $1,
-                   mtt_itm_count    = mtt_itm_count + CASE WHEN $1 > 0 THEN 1 ELSE 0 END,
-                   mtt_wins         = mtt_wins + 1
-                 WHERE id=$2`,
-                [wPrize || 0, wSkt.userId]);
-            } else {
-              await client.query(
-                `UPDATE users SET mtt_wins = mtt_wins + 1 WHERE id=$1`,
-                [wSkt.userId]);
-            }
-          });
-        } else if (wPrize > 0) {
-          await wallet.credit(wSkt.userId, wPrize, tCurrency);
-        }
-        if (wPrize > 0) await _emitBalance(wSkt, tCurrency);
-        // Achievement check after tournament win — champion, triple crown, shark, etc.
-        checkAchievementsForUser(wSkt.userId).then(newly => {
-          if (newly.length) wSkt.emit('achievementsUnlocked', { achievements: newly });
-        }).catch(() => {});
-      } catch(e) { console.error('[TournLedger]', e.message); }
+  if (tourn.status === 'finished') {
+    const winner = tourn.registeredPlayers.find(p => p.place === 1);
+    if (winner) await _payFinisher(tourn, winner.userId, 1, winner.prize || 0);
+    io.to('tourn_' + tournId).emit('sngResult', { results: tourn.results });
+    if (tourn.persistent) await dbQuery(`UPDATE tournaments SET status='finished', updated_at=now() WHERE id=$1`, [tournId]).catch(()=>{});
+    for (const tid of Object.keys(tourn.tables)) {
+      tableManager.removeTable(tid);
+      antiCheat.onTableRemoved(tid);
+      _preflopActors.delete(tid);
     }
-    io.to('tourn_' + tournId).emit('sngResult', { results: updatedTourn.results });
-    await dbQuery(`UPDATE tournaments SET status='finished', updated_at=now() WHERE id=$1`, [tournId]).catch(()=>{});
-    tableManager.removeTable(tableId);
-    antiCheat.onTableRemoved(tableId);
-    _preflopActors.delete(tableId);
-  } else {
-    // Table balancing: check if any players need to move between tables. Runs between hands.
-    _applyTableBalancing(tournId);
-    io.to('tourn_' + tournId).emit('tournState', tournamentEngine.getState(tournId));
-
-    // Bubble hand-for-hand coordination: if we're on the bubble, mark this table ready
-    // and only start new hands when ALL tables have finished the current hand.
-    const onBubble = tournamentEngine.isOnBubble(tournId);
-    if (onBubble) {
-      tournamentEngine.markTableReadyDuringBubble(tournId, tableId);
-      io.emit('tournBubbleSync', { tournId, tableId, waiting: true });
-      // Speed up auto-fold to 5s on all tables so absent players don't stall the bubble.
-      const tourn = tournamentEngine.get(tournId);
-      if (tourn) Object.keys(tourn.tables).forEach(tid => tableManager.setAutoFoldDelay(tid, 5000));
-    } else {
-      // Post-bubble: restore standard 20s auto-fold.
-      const tourn = tournamentEngine.get(tournId);
-      if (tourn) Object.keys(tourn.tables).forEach(tid => tableManager.setAutoFoldDelay(tid, 20000));
-    }
-    setTimeout(() => {
-      const tRemaining = tournamentEngine.get(tournId);
-      if (!tRemaining || tRemaining.status !== 'running') return;
-      // Refresh bubble state now that timeout elapsed.
-      const bubbleNow = tournamentEngine.isOnBubble(tournId);
-      if (bubbleNow) {
-        // Only start if all tables are ready.
-        let allReady = true;
-        const readyMap = tRemaining._bubbleReady || {};
-        for (const tid of Object.keys(tRemaining.tables)) {
-          if (!readyMap[tid]) { allReady = false; break; }
-        }
-        if (!allReady) return;
-        tournamentEngine.clearBubbleReady(tournId);
-      }
-      Object.keys(tRemaining.tables).forEach(tid => {
-        tryStartNewHand(tid);
-        _playBotIfActive(tid, tournId);
-      });
-    }, 3500);
+    return;
   }
+
+  io.to(tableId).emit('tableState', tableManager.getTableState(tableId));
+  io.to('tourn_' + tournId).emit('tournState', tournamentEngine.getState(tournId));
+  // Absent players hold everyone up most on the bubble, so fold them faster there.
+  const onBubble = tournamentEngine.isOnBubble(tournId);
+  if (onBubble && Object.keys(tourn.tables).length > 1) io.to('tourn_' + tournId).emit('tournBubbleSync', { tournId, tableId, waiting: true });
+  Object.keys(tourn.tables).forEach(tid => tableManager.setAutoFoldDelay(tid, onBubble ? 5000 : null));
+  setTimeout(() => _dealTournament(tournId), HAND_GAP_MS);
 }
 
 // Apply any multi-table balancing/breaking/consolidation moves indicated by the engine.
@@ -1937,8 +1809,7 @@ function _applyTableBalancing(tournId) {
       skt.leave(mv.fromTableId);
       skt.join(mv.toTableId);
       // Compute new seat index from the tableManager state
-      const newState = tableManager.getTableState(mv.toTableId);
-      const newSeatIdx = newState?.seats?.findIndex(x => x.socketId === mv.socketId) ?? 0;
+      const newSeatIdx = tableManager.seatNumber(mv.toTableId, mv.socketId);
       skt.emit('tournTableMove', {
         tournId,
         fromTableId: mv.fromTableId,
@@ -1971,6 +1842,7 @@ async function _cancelAndRefundTournament(tourn, reason) {
         [tourn.id])).rows;
       for (const e of entries) {
         await wallet.credit(e.user_id, Number(e.buy_in), e.currency || 'royal', client);
+        await _undoEntryStats(client, e.user_id, e);
         await client.query(
           `UPDATE tournament_entries SET status='refunded', updated_at=now() WHERE id=$1`,
           [e.id]);
@@ -1978,7 +1850,9 @@ async function _cancelAndRefundTournament(tourn, reason) {
       console.log(`[TournCancel] ${tourn.id} → cancelled (${reason}); refunded ${entries.length} entries`);
     });
   } catch (e) {
+    // Entries stay 'active', so another cancel — or the next restart — refunds them.
     console.error(`[TournCancel] ${tourn.id} cancel/refund failed:`, e.message);
+    return false;
   }
   tourn.registeredPlayers.forEach(p => {
     if (p.isBot || !p.socketId) return;
@@ -1986,6 +1860,7 @@ async function _cancelAndRefundTournament(tourn, reason) {
     if (!pSocket) return;
     pSocket.emit('tournCancelled', { tournId: tourn.id, reason });
   });
+  return true;
 }
 
 // Tick: flip statuses based on start_time.
@@ -2004,7 +1879,7 @@ async function tournamentStatusTick() {
         if (tourn.registeredPlayers.length < 2) {
           await _cancelAndRefundTournament(tourn, 'insufficient_registrations');
         } else {
-          await _launchPersistentTournament(tourn);
+          await _launchTournament(tourn);
         }
       }
     } catch (e) {
@@ -2023,6 +1898,11 @@ async function hydratePersistentTournaments() {
      WHERE status='running' RETURNING id`
   );
   if (zombieUpdate.length) console.log(`[Hydrate] Marked ${zombieUpdate.length} orphan 'running' tournaments as cancelled.`);
+  await loadScheduledTournaments();
+}
+
+// Load new tournaments into memory. Safe to repeat: known ones are left alone.
+async function loadScheduledTournaments() {
   const rows = await dbQuery(
     `SELECT * FROM tournaments WHERE status IN ('scheduled','registering') ORDER BY start_time ASC`
   );
@@ -2070,6 +1950,9 @@ async function recoverOrphanedTournamentEntries() {
 const { generateUpcomingTournaments } = require('./tournamentScheduler');
 const { initAuth } = require('./auth');
 
+// Last resort: log and keep serving rather than drop every table.
+process.on('unhandledRejection', (e) => console.error('[Unhandled]', e));
+
 const PORT = process.env.PORT || 3001;
 initAuth().then(async () => {
   await _loadAssetsFromDB();
@@ -2080,7 +1963,7 @@ initAuth().then(async () => {
   await generateUpcomingTournaments();      // create instance rows from templates
   await hydratePersistentTournaments();      // load pre-start tournaments into memory
   await recoverOrphanedTournamentEntries();  // refund or restore ledger entries
-  setInterval(() => generateUpcomingTournaments().catch(e => console.error('[TournScheduler]', e.message)), 60 * 60 * 1000);
+  setInterval(() => generateUpcomingTournaments().then(() => getPool() && loadScheduledTournaments()).catch(e => console.error('[TournScheduler]', e.message)), 60 * 60 * 1000);
   setInterval(() => tournamentStatusTick().catch(e => console.error('[TournTick]', e.message)), 30 * 1000);
   server.listen(PORT, () => console.log(`Royal Flush backend :${PORT}`));
 });

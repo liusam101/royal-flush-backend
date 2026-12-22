@@ -3,7 +3,7 @@
 // ══════════════════════════════════════════════════════════════════
 const { GameEngine } = require('./gameEngine');
 
-const tournaments = {};
+const tournaments = Object.create(null); // no prototype: ids come from clients
 let tIdCounter = 1;
 const TOURN_TTL_MS = 24 * 60 * 60 * 1000;
 setInterval(() => {
@@ -75,19 +75,37 @@ function _shuffle(arr) {
   return out;
 }
 
+// Turn payout percentages into prizes that add up to the whole pool. The list is
+// cut to the size of the field (someone always finishes unpaid) and rescaled, so
+// lists that don't sum to 100 and small fields don't leave money undistributed.
+function _splitPool(pool, pcts, entrants) {
+  const paid  = pcts.slice(0, Math.max(1, Math.min(pcts.length, entrants - 1)));
+  const total = paid.reduce((a, b) => a + Number(b), 0);
+  const prizes = paid.map((pct, i) => ({
+    place: i + 1,
+    pct: Math.round(Number(pct) / total * 10000) / 100,
+    amount: Math.floor(pool * Number(pct) / total * 100 + 1e-6) / 100,
+  }));
+  const left = Math.round((pool - prizes.reduce((a, p) => a + p.amount, 0)) * 100) / 100;
+  prizes[0].amount = Math.round((prizes[0].amount + left) * 100) / 100; // odd cents
+  return prizes;
+}
+
 // Recompute prize pool and prize breakdown for a tournament. Excludes bots since they
 // don't put in a real buy-in. Prefers frozen template percentages when present.
 function _recomputePrizes(t) {
-  const humanCount = t.registeredPlayers.filter(p => !p.isBot).length;
-  t.prizePool = Math.floor(humanCount * t.buyIn * 0.95 * 100) / 100; // 5% rake
+  // Every buy-in counts, including re-entries.
+  const buyIns = t.registeredPlayers.filter(p => !p.isBot).reduce((n, p) => n + 1 + (p.reentryCount || 0), 0);
+  t.prizePool = Math.floor(buyIns * t.buyIn * 0.95 * 100 + 1e-6) / 100; // 5% rake
   if (t.prizePool < t.guarantee) t.prizePool = t.guarantee;
-  if (t.prizePcts?.length) {
-    t.prizes = t.prizePcts.map((pct, i) => ({
-      place: i + 1, pct,
-      amount: Math.floor(t.prizePool * pct / 100 * 100) / 100,
-    }));
-  } else {
-    t.prizes = getPrizeStructure(t.registeredPlayers.length, t.prizePool, t.isSNG||false);
+  if (t.currency === 'gold') t.prizePool = Math.floor(t.prizePool);
+  const n = t.registeredPlayers.length;
+  const pcts = t.prizePcts?.length ? t.prizePcts : getPrizeStructure(n, t.prizePool, t.isSNG || false).map(p => p.pct);
+  t.prizes = _splitPool(t.prizePool, pcts, n);
+  if (t.currency === 'gold') { // whole chips only
+    let spare = t.prizePool;
+    t.prizes.forEach(p => { p.amount = Math.floor(p.amount); spare -= p.amount; });
+    t.prizes[0].amount += spare;
   }
 }
 
@@ -145,8 +163,8 @@ const tournamentEngine = {
     if (!player.eliminated) return { ok:false, error:'You have not busted yet' };
     const allowed = t.reentriesAllowed ?? 0;
     if (allowed <= 0) return { ok:false, error:'Re-entry not allowed for this tournament' };
+    if ((player.reentryCount || 0) >= allowed) return { ok:false, error:'Max re-entries reached' };
     player.reentryCount = (player.reentryCount || 0) + 1;
-    if (player.reentryCount > allowed) return { ok:false, error:'Max re-entries reached' };
     // Restore player state to fresh.
     player.eliminated = false;
     player.place = null;
@@ -168,9 +186,10 @@ const tournamentEngine = {
     if (t.status !== 'running') return { ok:false, error:'Late reg only allowed while running' };
     if (t.registeredPlayers.length >= t.maxPlayers) return { ok:false, error:'Tournament full' };
     const isDup = userId
-      ? t.registeredPlayers.find(p=>p.userId===userId && !p.eliminated)
-      : t.registeredPlayers.find(p=>p.socketId===socketId && !p.eliminated);
-    if (isDup) return { ok:false, error:'Already registered' };
+      ? t.registeredPlayers.find(p=>p.userId===userId)
+      : t.registeredPlayers.find(p=>p.socketId===socketId);
+    // Busted players come back through re-entry, which has its own limits.
+    if (isDup) return { ok:false, error: isDup.eliminated ? 'You have already played this tournament' : 'Already registered' };
     t.registeredPlayers.push({ userId, socketId, name:playerName, chips:t.startingStack, tableId:null, seatIdx:null, eliminated:false, place:null, prize:0 });
     _recomputePrizes(t);
     return { ok:true, registered:t.registeredPlayers.length, late:true };
@@ -382,6 +401,8 @@ const tournamentEngine = {
     const tableIds = Object.keys(t.tables);
     if (tableIds.length <= 1) return [];
 
+    // Only move players from tables that are between hands.
+    const idle = (tid) => !tableManager.isHandInProgress(tid);
     const moves = [];
     const counts = this._tableCounts(t, tableManager);
     const totalRemaining = Object.values(counts).reduce((a,b)=>a+b, 0);
@@ -391,7 +412,7 @@ const tournamentEngine = {
       // Pick one table to survive (the one with the most players — fewer moves).
       const survivor = Object.keys(counts).sort((a,b) => counts[b]-counts[a])[0];
       for (const tid of tableIds) {
-        if (tid === survivor) continue;
+        if (tid === survivor || !idle(tid)) continue;
         const s = tableManager.getTableState(tid);
         if (!s) continue;
         for (const seat of s.seats) {
@@ -412,7 +433,10 @@ const tournamentEngine = {
     // to other tables (favouring smaller ones).
     for (const tid of tableIds) {
       if (counts[tid] === 0) continue;
-      if (counts[tid] >= 5) continue;
+      if (counts[tid] >= 5 || !idle(tid)) continue;
+      // Everyone must fit at the other tables.
+      const room = tableIds.reduce((n, x) => n + (x !== tid && counts[x] > 0 ? Math.max(0, 9 - counts[x]) : 0), 0);
+      if (room < counts[tid]) continue;
       const s = tableManager.getTableState(tid);
       if (!s) continue;
       // Ensure we still have OTHER tables to move to.
@@ -437,7 +461,7 @@ const tournamentEngine = {
 
     // Regular balancing — move one player from biggest table to smallest if diff >= 2.
     const { minTid, minN, maxTid, maxN } = this._extremeTables(counts);
-    if (maxN - minN >= 2 && minTid && maxTid && minTid !== maxTid) {
+    if (maxN - minN >= 2 && idle(maxTid) && minTid && maxTid && minTid !== maxTid) {
       const s = tableManager.getTableState(maxTid);
       if (s?.seats?.length) {
         // Pick a random non-folded seat to move (avoid moving mid-hand fold state)
@@ -462,16 +486,18 @@ const tournamentEngine = {
     const t = tournaments[tournId];
     if (!t) return { moves: [], brokenTables: [] };
     const brokenTables = new Set();
+    const done = [];
     for (const mv of moves) {
-      // Remove from old table
+      // Take the new seat first, so a refused move can never lose a player.
+      const seat = tableManager.getTableState(mv.fromTableId)?.seats.find(s => s.socketId === mv.socketId);
+      if (!seat) continue;
+      const away = seat.disconnected || seat.sitOut;
+      const joined = tableManager.joinTable(mv.toTableId, mv.socketId, mv.name, seat.stack, { away });
+      if (!joined.ok) { console.warn(`[TournBalance] could not move ${mv.name}: ${joined.error}`); continue; }
       tableManager.leaveTable(mv.fromTableId, mv.socketId);
-      // Update engine bookkeeping — find the registeredPlayer that owns this seat and re-point them
+      done.push(mv);
       const player = t.registeredPlayers.find(p => p.socketId === mv.socketId);
-      if (player) {
-        player.tableId = mv.toTableId;
-      }
-      // Seat at new table with the same stack
-      tableManager.joinTable(mv.toTableId, mv.socketId, mv.name, mv.stack);
+      if (player) player.tableId = mv.toTableId;
       // Update engine's t.tables[fromTableId].seats
       const from = t.tables[mv.fromTableId];
       if (from) from.seats = from.seats.filter(x => x.socketId !== mv.socketId);
@@ -490,7 +516,7 @@ const tournamentEngine = {
       delete t.tables[tid];
       tableManager.removeTable(tid);
     });
-    return { moves, brokenTables: [...brokenTables] };
+    return { moves: done, brokenTables: [...brokenTables] };
   },
 
   _startBlindTimer(t, io, onTableState) {
@@ -539,6 +565,7 @@ const tournamentEngine = {
       const cur = tournaments[tournId];
       if (!cur) return;
       cur.onBreakUntil = null;
+      this.onBreakEnd?.(tournId); // the server deals the next hands
       if (io) io.emit('tournResume', { tournId: cur.id });
       console.log(`[TournBreak] ${cur.id} resumed`);
     }, breakMs);
@@ -560,33 +587,13 @@ const tournamentEngine = {
     return remaining === paidSpots + 1;
   },
 
-  // Called by server when a table finishes a hand. Marks the table 'ready to start' next hand.
-  // Returns true if this call should block (waiting on other tables), false if we should start.
-  markTableReadyDuringBubble(tournId, tableId) {
-    const t = tournaments[tournId];
-    if (!t) return false;
-    t._bubbleReady = t._bubbleReady || {};
-    t._bubbleReady[tableId] = true;
-    return true; // caller should wait; server checks all-ready separately
-  },
-
-  // Returns true if this table must currently wait (bubble mode + not all tables ready yet).
+  // Hand-for-hand: on the bubble, a table waits until every other table has
+  // finished its hand.
   isBubbleWaiting(tournId, tableId) {
+    const { tableManager } = require('./tableManager');
     const t = tournaments[tournId];
     if (!t || !this.isOnBubble(tournId)) return false;
-    // Wait if not all tables have reported ready.
-    const readyMap = t._bubbleReady || {};
-    const activeTids = Object.keys(t.tables);
-    for (const tid of activeTids) {
-      if (!readyMap[tid]) return true;
-    }
-    // All ready — clear the map and let the next tryStartNewHand proceed.
-    return false;
-  },
-
-  clearBubbleReady(tournId) {
-    const t = tournaments[tournId];
-    if (t) t._bubbleReady = {};
+    return Object.keys(t.tables).some(tid => tid !== tableId && tableManager.isHandInProgress(tid));
   },
 
   eliminatePlayer(tournId, socketId) {
@@ -611,7 +618,7 @@ const tournamentEngine = {
       t.status = 'finished';
       clearInterval(t.blindTimer);
     }
-    return { eliminated:player.name, place:player.place, prize:player.prize, remaining:remaining.length };
+    return { userId:player.userId, eliminated:player.name, place:player.place, prize:player.prize, remaining:remaining.length };
   },
 
   pause(tournId)  { const t=tournaments[tournId]; if(t){ t.status='paused'; clearInterval(t.blindTimer); } },
